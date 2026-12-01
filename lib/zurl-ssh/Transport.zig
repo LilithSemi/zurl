@@ -352,6 +352,9 @@ has_session_id: bool,
 choice: ?algorithms.Choice,
 /// Whether both sides asked for strict key exchange.
 strict_kex: bool,
+/// The host key types the verifier knows for the peer. Read once, before
+/// the first `SSH_MSG_KEXINIT`, and kept for rekeys.
+prefer_host_keys: hostkey.KeyTypes,
 
 /// How many bytes have crossed the wire since the last key exchange, both
 /// directions counted.
@@ -428,6 +431,7 @@ pub fn init(
     t.session_id = @splat(0);
     t.has_session_id = false;
     t.choice = null;
+    t.prefer_host_keys = .empty;
     t.strict_kex = false;
     t.bytes_since_kex = 0;
     t.kex_finished_at = Io.Timestamp.now(io, .awake);
@@ -547,6 +551,9 @@ pub fn handshake(t: *Transport) KexError!void {
         t.readBound(version.max_preamble_bytes + version.max_line_bytes),
     );
     t.server_version_len = server.text.len;
+    if (t.options.verifier.known_types) |known| {
+        t.prefer_host_keys = known(t.options.verifier.ctx, t.options.peer);
+    }
 
     try t.runKex(null);
     t.established = true;
@@ -681,7 +688,12 @@ pub fn disconnect(
 fn runKex(t: *Transport, received: ?[]const u8) KexError!void {
     var cookie: [algorithms.cookie_bytes]u8 = undefined;
     try t.io.randomSecure(&cookie);
-    const client_kexinit = algorithms.writeKexinit(&t.client_kexinit_storage, cookie) catch
+    const client_kexinit = algorithms.writeKexinit(
+        &t.client_kexinit_storage,
+        cookie,
+        t.prefer_host_keys,
+        !t.has_session_id,
+    ) catch
         return error.PayloadTooLong;
     t.client_kexinit_len = client_kexinit.len;
     try t.sendPacket(client_kexinit);
@@ -699,7 +711,7 @@ fn runKex(t: *Transport, received: ?[]const u8) KexError!void {
 
     const server_kexinit = t.server_kexinit_storage[0..t.server_kexinit_len];
     const parsed = try algorithms.parseKexinit(server_kexinit);
-    var choice = try algorithms.negotiate(parsed);
+    var choice = try algorithms.negotiate(parsed, t.prefer_host_keys);
 
     // **Strict key exchange is agreed once and it stays agreed.**
     // OpenSSH's rule reads the marker in the first `SSH_MSG_KEXINIT`

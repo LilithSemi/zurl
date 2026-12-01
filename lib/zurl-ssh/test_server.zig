@@ -106,6 +106,10 @@ pub const Script = struct {
     /// Present the 2048 bit RSA key of `rsa_fixtures` and sign with
     /// `rsa-sha2-512`. Pair it with `host_key_names`.
     rsa_host_key: bool = false,
+    /// Hold both host keys and present the type of the first name on the
+    /// client list that `host_key_names` also lists. Pair it with
+    /// `host_key_names` that names both.
+    both_host_keys: bool = false,
     /// The cipher names to offer, in both directions.
     cipher_names: []const u8 = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com",
     /// The compression names to offer.
@@ -383,6 +387,8 @@ script: Script,
 host_key: Ed25519.KeyPair,
 host_key_blob_storage: [hostkey.max_blob_bytes]u8,
 host_key_blob_len: usize,
+/// Whether the key this run presents is the RSA one.
+present_rsa: bool,
 
 reader: ?*std.Io.Reader,
 writer: ?*std.Io.Writer,
@@ -473,18 +479,8 @@ pub fn start(s: *Server, script: Script) !void {
 
     s.script = script;
     s.host_key = try Ed25519.KeyPair.generateDeterministic(host_key_seed);
-    var blob: wire.Writer = .init(&s.host_key_blob_storage);
-    if (script.rsa_host_key) {
-        var key: RsaFixtureKey = undefined;
-        try key.load(host_key_bits);
-        try blob.string("ssh-rsa");
-        try blob.mpint(key.e[0..key.e_len]);
-        try blob.mpint(key.n[0..key.n_len]);
-    } else {
-        try blob.string("ssh-ed25519");
-        try blob.string(&s.host_key.public_key.toBytes());
-    }
-    s.host_key_blob_len = blob.written().len;
+    s.present_rsa = script.rsa_host_key;
+    try s.writeHostKeyBlob();
 
     s.reader = null;
     s.writer = null;
@@ -565,6 +561,37 @@ fn signRsa(bits: usize, message: []const u8, out: []u8) ![]u8 {
         .d = key.d[0..key.d_len],
     };
     return private.sign(.sha512, message, out);
+}
+
+/// Writes the blob of the RSA fixture key.
+fn writeRsaBlob(blob: *wire.Writer) !void {
+    var key: RsaFixtureKey = undefined;
+    try key.load(host_key_bits);
+    try blob.string("ssh-rsa");
+    try blob.mpint(key.e[0..key.e_len]);
+    try blob.mpint(key.n[0..key.n_len]);
+}
+
+/// Writes the blob of the key this run presents.
+fn writeHostKeyBlob(s: *Server) !void {
+    var blob: wire.Writer = .init(&s.host_key_blob_storage);
+    if (s.present_rsa) {
+        try writeRsaBlob(&blob);
+    } else {
+        try blob.string("ssh-ed25519");
+        try blob.string(&s.host_key.public_key.toBytes());
+    }
+    s.host_key_blob_len = blob.written().len;
+}
+
+/// The `known_hosts` line text for the RSA key of this fixture, into `out`.
+pub fn rsaKnownHostsLine(out: []u8, host: []const u8) ![]u8 {
+    var blob_storage: [hostkey.max_blob_bytes]u8 = undefined;
+    var blob: wire.Writer = .init(&blob_storage);
+    try writeRsaBlob(&blob);
+    var text: [hostkey.max_blob_bytes * 2]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&text, blob.written());
+    return std.fmt.bufPrint(out, "{s} ssh-rsa {s}\n", .{ host, encoded });
 }
 
 /// The host key blob this fixture presents.
@@ -843,6 +870,17 @@ fn runKexServer(s: *Server, received: ?[]const u8) !void {
     // walks the client's names against its own offer.
     const chosen_c2s = try chooseCipher(parsed.cipher_client_to_server, s.script.cipher_names);
     const chosen_s2c = try chooseCipher(parsed.cipher_server_to_client, s.script.cipher_names);
+    if (s.script.both_host_keys) {
+        const names: wire.NameList = .{ .text = s.script.host_key_names };
+        var it = parsed.host_key.iterator();
+        while (it.next()) |name| {
+            if (!names.contains(name)) continue;
+            const algorithm = hostkey.fromName(name) orelse continue;
+            s.present_rsa = hostkey.keyTypeOf(algorithm) == .rsa;
+            break;
+        }
+        try s.writeHostKeyBlob();
+    }
 
     if (s.script.chatter_in_kex) try s.sendPacket("\x02\x00\x00\x00\x03bad");
 
@@ -880,7 +918,7 @@ fn runKexServer(s: *Server, received: ?[]const u8) !void {
     try reply.string(&pair.public_key);
     var signature_storage: [512]u8 = undefined;
     var signature_writer: wire.Writer = .init(&signature_storage);
-    if (s.script.rsa_host_key) {
+    if (s.present_rsa) {
         var signature: [rsa.max_modulus_bytes]u8 = undefined;
         try signature_writer.string("rsa-sha2-512");
         const bits: usize = if (s.script.wrong_signing_key) wrong_rsa_bits else host_key_bits;

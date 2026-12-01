@@ -20,6 +20,7 @@ const Transport = @import("Transport.zig");
 const algorithms = @import("algorithms.zig");
 const cipher = @import("cipher.zig");
 const hostkey = @import("hostkey.zig");
+const knownhosts = @import("knownhosts.zig");
 const messages = @import("messages.zig");
 const test_server = @import("test_server.zig");
 
@@ -651,4 +652,38 @@ test "an RSA host key with a signature from another RSA key is refused" {
     defer f.stop();
 
     try testing.expectError(error.HostKeySignatureInvalid, f.transport.handshake());
+}
+
+test "a host that holds both key types presents the one known_hosts records" {
+    var f = try Fixture.start(.{
+        .rsa_host_key = false,
+        .both_host_keys = true,
+        .host_key_names = "ssh-ed25519,rsa-sha2-512",
+    }, .{});
+    defer f.stop();
+
+    var line_storage: [4096]u8 = undefined;
+    const line = try test_server.rsaKnownHostsLine(&line_storage, "fixture.test");
+    var checker: knownhosts.Checker = .{ .policy = .{ .known_hosts = line } };
+    f.transport.options.verifier = checker.verifier();
+
+    try f.transport.handshake();
+    const choice = f.transport.negotiated() orelse return error.TestExpectedChoice;
+    try testing.expectEqual(hostkey.Algorithm.rsa_sha2_512, choice.host_key);
+    try testing.expectEqual(knownhosts.Outcome.match, checker.outcome.?);
+}
+
+test "a host that holds both key types and is unknown to known_hosts presents ed25519" {
+    var f = try Fixture.start(.{
+        .both_host_keys = true,
+        .host_key_names = "ssh-ed25519,rsa-sha2-512",
+    }, .{});
+    defer f.stop();
+
+    var checker: knownhosts.Checker = .{ .policy = .{ .known_hosts = "" } };
+    f.transport.options.verifier = checker.verifier();
+
+    try testing.expectError(error.HostKeyUnknown, f.transport.handshake());
+    const choice = f.transport.negotiated() orelse return error.TestExpectedChoice;
+    try testing.expectEqual(hostkey.Algorithm.ssh_ed25519, choice.host_key);
 }

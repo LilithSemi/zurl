@@ -335,7 +335,21 @@ pub const Checker = struct {
 
     /// The trust decision this `Checker` makes, as `Transport` wants it.
     pub fn verifier(c: *Checker) hostkey.Verifier {
-        return .{ .ctx = c, .decide = decide };
+        return .{ .ctx = c, .decide = decide, .known_types = knownTypesHook };
+    }
+
+    fn knownTypesHook(ctx: ?*anyopaque, peer: hostkey.Peer) hostkey.KeyTypes {
+        const c: *Checker = @ptrCast(@alignCast(ctx.?));
+        return c.knownTypes(peer);
+    }
+
+    /// The key types the file holds for `peer`. A pin or `-k` gives the
+    /// empty set, because the file does not decide then.
+    pub fn knownTypes(c: *Checker, peer: hostkey.Peer) hostkey.KeyTypes {
+        if (c.policy.sha256_pin != null or c.policy.md5_pin != null) return .empty;
+        if (c.policy.insecure) return .empty;
+        const text = c.policy.known_hosts orelse return .empty;
+        return typesInFile(text, peer);
     }
 
     fn decide(
@@ -430,6 +444,26 @@ pub const Checker = struct {
     }
 };
 
+/// The key types of the lines in `text` that name `peer`. A revoked line
+/// and a certificate authority line add nothing.
+fn typesInFile(text: []const u8, peer: hostkey.Peer) hostkey.KeyTypes {
+    var found: hostkey.KeyTypes = .empty;
+    var name_storage: [max_line_bytes]u8 = undefined;
+    const name = hostName(&name_storage, peer) orelse return found;
+    if (name.len == 0) return found;
+
+    var scratch: Counters = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len > max_line_bytes) continue;
+        const host_line = hostLine(line, name, &scratch) orelse continue;
+        if (host_line.revoked) continue;
+        if (host_line.key_type) |key_type| found.insert(key_type);
+    }
+    return found;
+}
+
 /// Walks `text` and says what it holds about `peer` and `blob`.
 ///
 /// **One line that carries this key is enough.** A file may name a host on
@@ -495,8 +529,17 @@ fn stronger(a: Outcome, b: Outcome) Outcome {
     return if (rank.of(b) > rank.of(a)) b else a;
 }
 
-/// Reads one line, or null when it says nothing about this host.
-fn readLine(line: []const u8, name: []const u8, blob: []const u8, counters: *Counters) ?Outcome {
+/// A line that names the host.
+const HostLine = struct {
+    revoked: bool,
+    /// Null when the line names a key type this build cannot verify.
+    key_type: ?hostkey.KeyType,
+    key_text: []const u8,
+};
+
+/// Reads the fields of one line, or null when it says nothing about this
+/// host.
+fn hostLine(line: []const u8, name: []const u8, counters: *Counters) ?HostLine {
     var fields = std.mem.tokenizeAny(u8, line, " \t");
     var first = fields.next() orelse {
         counters.comments += 1;
@@ -539,12 +582,20 @@ fn readLine(line: []const u8, name: []const u8, blob: []const u8, counters: *Cou
     if (!matchHostField(first, name, counters)) return null;
     counters.host_matches += 1;
 
+    const key_type = hostkey.keyTypeFromName(algorithm_text);
+    if (key_type == null) counters.other_algorithm += 1;
+    return .{ .revoked = revoked, .key_type = key_type, .key_text = key_text };
+}
+
+/// Reads one line, or null when it says nothing about this host.
+fn readLine(line: []const u8, name: []const u8, blob: []const u8, counters: *Counters) ?Outcome {
+    const host_line = hostLine(line, name, counters) orelse return null;
+    const revoked = host_line.revoked;
+    const key_text = host_line.key_text;
+
     // The host is named. Now the key, and an algorithm this build cannot
     // verify says nothing about the key it was shown.
-    const line_type = hostkey.keyTypeFromName(algorithm_text) orelse {
-        counters.other_algorithm += 1;
-        return .algorithm_unknown;
-    };
+    const line_type = host_line.key_type orelse return .algorithm_unknown;
 
     var key_storage: [max_key_bytes]u8 = undefined;
     const decoder = std.base64.standard.Decoder;
@@ -1539,4 +1590,34 @@ test "an RSA line with another RSA key is a change, and a revoked RSA key is rej
 
     var revoked: Checker = .{ .policy = .{ .known_hosts = "@revoked " ++ rsa_line } };
     try testing.expectError(error.HostKeyRejected, revoked.check(rsa_peer, key, blob));
+}
+
+test "knownTypes lists the key types the file holds for the host" {
+    const ed_line = sample_plain_line;
+    var rsa_only: Checker = .{ .policy = .{ .known_hosts = rsa_line } };
+    try testing.expect(rsa_only.knownTypes(rsa_peer).eql(.initOne(.rsa)));
+
+    var both: Checker = .{ .policy = .{ .known_hosts = ed_line ++ "\n" ++ rsa_line } };
+    try testing.expect(both.knownTypes(rsa_peer).eql(.initMany(&.{ .ed25519, .rsa })));
+
+    // A revoked key and a certificate authority are not keys to prefer.
+    var revoked: Checker = .{ .policy = .{ .known_hosts = "@revoked " ++ rsa_line } };
+    try testing.expect(revoked.knownTypes(rsa_peer).eql(.empty));
+    var authority: Checker = .{ .policy = .{ .known_hosts = "@cert-authority " ++ rsa_line } };
+    try testing.expect(authority.knownTypes(rsa_peer).eql(.empty));
+
+    // Another host adds nothing, and neither does a missing file.
+    var other: Checker = .{ .policy = .{ .known_hosts = rsa_line } };
+    try testing.expect(other.knownTypes(.{ .host = "127.0.0.2", .port = 2222 }).eql(.empty));
+    var missing: Checker = .{ .policy = .{} };
+    try testing.expect(missing.knownTypes(rsa_peer).eql(.empty));
+}
+
+test "knownTypes is empty under a pin and under insecure" {
+    var pinned: Checker = .{ .policy = .{ .known_hosts = rsa_line, .sha256_pin = sample_sha256 } };
+    try testing.expect(pinned.knownTypes(rsa_peer).eql(.empty));
+    var md5: Checker = .{ .policy = .{ .known_hosts = rsa_line, .md5_pin = sample_md5 } };
+    try testing.expect(md5.knownTypes(rsa_peer).eql(.empty));
+    var insecure: Checker = .{ .policy = .{ .known_hosts = rsa_line, .insecure = true } };
+    try testing.expect(insecure.knownTypes(rsa_peer).eql(.empty));
 }

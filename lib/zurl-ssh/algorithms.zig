@@ -104,6 +104,22 @@ pub const offered_kex = [_][]const u8{
 /// The host key names this build can verify, in preference order.
 pub const offered_host_key = [_][]const u8{ "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256" };
 
+/// `offered_host_key`, with the algorithms of the key types in `prefer` moved
+/// to the front. Each group keeps its order.
+pub fn hostKeyOrder(prefer: hostkey.KeyTypes) [offered_host_key.len][]const u8 {
+    var order: [offered_host_key.len][]const u8 = undefined;
+    var at: usize = 0;
+    for ([_]bool{ true, false }) |want| {
+        for (offered_host_key) |candidate| {
+            const algorithm = hostkey.fromName(candidate).?;
+            if (prefer.contains(hostkey.keyTypeOf(algorithm)) != want) continue;
+            order[at] = candidate;
+            at += 1;
+        }
+    }
+    return order;
+}
+
 /// The ciphers this build can run, in preference order.
 ///
 /// **AES-GCM comes first because of CVE-2023-48795.** See the module
@@ -203,12 +219,23 @@ pub fn parseKexinit(payload: []const u8) ParseError!Kexinit {
 /// and the reason is that both cookies go into the exchange hash. A
 /// predictable cookie lets a peer fix part of a hash the other side signs.
 /// This module draws no entropy, so the caller passes the cookie in.
-pub fn writeKexinit(out: []u8, cookie: [cookie_bytes]u8) wire.WriteError![]u8 {
+///
+/// The host key list holds the algorithms of the key types in `prefer`
+/// first, so a server that holds several keys presents one the caller
+/// already knows. `first` is true for the first `SSH_MSG_KEXINIT` of a
+/// connection.
+pub fn writeKexinit(
+    out: []u8,
+    cookie: [cookie_bytes]u8,
+    prefer: hostkey.KeyTypes,
+    first: bool,
+) wire.WriteError![]u8 {
+    _ = first;
     var w: wire.Writer = .init(out);
     try w.byte(@backingInt(messages.Id.kexinit));
     try w.bytes(&cookie);
     try w.nameList(&offered_kex);
-    try w.nameList(&offered_host_key);
+    try w.nameList(&hostKeyOrder(prefer));
     try w.nameList(&offered_cipher);
     try w.nameList(&offered_cipher);
     try w.nameList(&offered_mac);
@@ -231,7 +258,7 @@ pub fn writeKexinit(out: []u8, cookie: [cookie_bytes]u8) wire.WriteError![]u8 {
 /// lists are all constants of this module.
 pub const kexinit_bytes = blk: {
     var counter: [1024]u8 = undefined;
-    const built = writeKexinit(&counter, @splat(0)) catch unreachable;
+    const built = writeKexinit(&counter, @splat(0), .empty, true) catch unreachable;
     break :blk built.len;
 };
 
@@ -290,10 +317,10 @@ pub const Choice = struct {
 /// `server` is what the server offered. The client's own lists are the
 /// constants above, and each choice is the first client name the server
 /// also names.
-pub fn negotiate(server: Kexinit) NegotiateError!Choice {
+pub fn negotiate(server: Kexinit, prefer: hostkey.KeyTypes) NegotiateError!Choice {
     const kex_name = wire.firstMatch(&supported_kex, server.kex) orelse
         return error.NoCommonKexAlgorithm;
-    const host_key_name = wire.firstMatch(&offered_host_key, server.host_key) orelse
+    const host_key_name = wire.firstMatch(&hostKeyOrder(prefer), server.host_key) orelse
         return error.NoCommonHostKeyAlgorithm;
     const to_server = wire.firstMatch(&offered_cipher, server.cipher_client_to_server) orelse
         return error.NoCommonCipher;
@@ -358,7 +385,7 @@ test "a KEXINIT this build wrote reads back as the lists it offers" {
     var storage: [kexinit_bytes]u8 = undefined;
     var cookie: [cookie_bytes]u8 = undefined;
     for (&cookie, 0..) |*b, i| b.* = @intCast(i);
-    const payload = try writeKexinit(&storage, cookie);
+    const payload = try writeKexinit(&storage, cookie, .empty, true);
 
     const parsed = try parseKexinit(payload);
     try testing.expectEqualSlices(u8, &cookie, &parsed.cookie);
@@ -384,7 +411,7 @@ test "the client's order decides, not the server's" {
         .cipher_c2s = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com",
         .cipher_s2c = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com",
     });
-    const choice = try negotiate(try parseKexinit(payload));
+    const choice = try negotiate(try parseKexinit(payload), .empty);
     try testing.expectEqual(
         cipher.Algorithm.aes256_gcm_openssh,
         choice.cipher_client_to_server,
@@ -408,7 +435,7 @@ test "AES-GCM is preferred over ChaCha20-Poly1305, and CVE-2023-48795 is why" {
     // a server with no marker is the case where it is open.
     var storage: [512]u8 = undefined;
     const payload = try writeServerKexinit(&storage, .{ .kex = curve25519_sha256 });
-    const choice = try negotiate(try parseKexinit(payload));
+    const choice = try negotiate(try parseKexinit(payload), .empty);
     try testing.expect(!choice.strict_kex);
     try testing.expectEqual(cipher.Algorithm.aes256_gcm_openssh, choice.cipher_client_to_server);
     try testing.expectEqual(cipher.Algorithm.aes256_gcm_openssh, choice.cipher_server_to_client);
@@ -420,7 +447,7 @@ test "AES-GCM is preferred over ChaCha20-Poly1305, and CVE-2023-48795 is why" {
         .cipher_c2s = "chacha20-poly1305@openssh.com",
         .cipher_s2c = "chacha20-poly1305@openssh.com",
     });
-    const second = try negotiate(try parseKexinit(only_chacha));
+    const second = try negotiate(try parseKexinit(only_chacha), .empty);
     try testing.expectEqual(
         cipher.Algorithm.chacha20_poly1305_openssh,
         second.cipher_server_to_client,
@@ -433,7 +460,7 @@ test "the two directions are negotiated on their own" {
         .cipher_c2s = "aes256-gcm@openssh.com",
         .cipher_s2c = "chacha20-poly1305@openssh.com",
     });
-    const choice = try negotiate(try parseKexinit(payload));
+    const choice = try negotiate(try parseKexinit(payload), .empty);
     try testing.expectEqual(cipher.Algorithm.aes256_gcm_openssh, choice.cipher_client_to_server);
     try testing.expectEqual(
         cipher.Algorithm.chacha20_poly1305_openssh,
@@ -444,7 +471,7 @@ test "the two directions are negotiated on their own" {
 test "the older curve25519 name is the same method" {
     var storage: [512]u8 = undefined;
     const payload = try writeServerKexinit(&storage, .{ .kex = curve25519_sha256_libssh });
-    const choice = try negotiate(try parseKexinit(payload));
+    const choice = try negotiate(try parseKexinit(payload), .empty);
     try testing.expectEqual(KexAlgorithm.curve25519_sha256, choice.kex);
     try testing.expectEqualStrings(curve25519_sha256_libssh, choice.kex_name);
 }
@@ -457,23 +484,23 @@ test "each category that has nothing in common is refused by its own name" {
         });
         try testing.expectError(
             error.NoCommonKexAlgorithm,
-            negotiate(try parseKexinit(payload)),
+            negotiate(try parseKexinit(payload), .empty),
         );
     }
     {
         const payload = try writeServerKexinit(&storage, .{ .host_key = "ssh-rsa,ssh-dss" });
         try testing.expectError(
             error.NoCommonHostKeyAlgorithm,
-            negotiate(try parseKexinit(payload)),
+            negotiate(try parseKexinit(payload), .empty),
         );
     }
     {
         const payload = try writeServerKexinit(&storage, .{ .cipher_s2c = "aes128-ctr" });
-        try testing.expectError(error.NoCommonCipher, negotiate(try parseKexinit(payload)));
+        try testing.expectError(error.NoCommonCipher, negotiate(try parseKexinit(payload), .empty));
     }
     {
         const payload = try writeServerKexinit(&storage, .{ .compression = "zlib" });
-        try testing.expectError(error.NoCommonCompression, negotiate(try parseKexinit(payload)));
+        try testing.expectError(error.NoCommonCompression, negotiate(try parseKexinit(payload), .empty));
     }
 }
 
@@ -483,7 +510,7 @@ test "a server that offers only the SHA-1 RSA signature gets an answer that name
         .host_key = "ssh-rsa,ssh-dss",
     });
     const parsed = try parseKexinit(payload);
-    try testing.expectError(error.NoCommonHostKeyAlgorithm, negotiate(parsed));
+    try testing.expectError(error.NoCommonHostKeyAlgorithm, negotiate(parsed, .empty));
 
     const refusal = hostKeyRefusal(parsed.host_key) orelse return error.TestExpectedRefusal;
     try testing.expectEqualStrings("ssh-rsa", refusal.algorithm);
@@ -502,12 +529,12 @@ test "strict key exchange is on only when the server names its own marker" {
         const payload = try writeServerKexinit(&storage, .{
             .kex = curve25519_sha256 ++ "," ++ strict_kex_server,
         });
-        const choice = try negotiate(try parseKexinit(payload));
+        const choice = try negotiate(try parseKexinit(payload), .empty);
         try testing.expect(choice.strict_kex);
     }
     {
         const payload = try writeServerKexinit(&storage, .{ .kex = curve25519_sha256 });
-        const choice = try negotiate(try parseKexinit(payload));
+        const choice = try negotiate(try parseKexinit(payload), .empty);
         try testing.expect(!choice.strict_kex);
     }
     {
@@ -516,7 +543,7 @@ test "strict key exchange is on only when the server names its own marker" {
         const payload = try writeServerKexinit(&storage, .{
             .kex = curve25519_sha256 ++ "," ++ strict_kex_client,
         });
-        const choice = try negotiate(try parseKexinit(payload));
+        const choice = try negotiate(try parseKexinit(payload), .empty);
         try testing.expect(!choice.strict_kex);
     }
 }
@@ -526,7 +553,7 @@ test "a marker is never chosen as a key exchange method" {
     // offered no method at all.
     var storage: [512]u8 = undefined;
     const payload = try writeServerKexinit(&storage, .{ .kex = strict_kex_client });
-    try testing.expectError(error.NoCommonKexAlgorithm, negotiate(try parseKexinit(payload)));
+    try testing.expectError(error.NoCommonKexAlgorithm, negotiate(try parseKexinit(payload), .empty));
 }
 
 test "a truncated or wrong KEXINIT is refused and never read past" {
@@ -549,20 +576,43 @@ test "a truncated or wrong KEXINIT is refused and never read past" {
 
 test "kexinit_bytes is what writeKexinit needs, and one byte less is not enough" {
     var exact: [kexinit_bytes]u8 = undefined;
-    const built = try writeKexinit(&exact, @splat(0));
+    const built = try writeKexinit(&exact, @splat(0), .empty, true);
     try testing.expectEqual(kexinit_bytes, built.len);
 
     var short: [kexinit_bytes - 1]u8 = undefined;
-    try testing.expectError(error.NoSpaceLeft, writeKexinit(&short, @splat(0)));
+    try testing.expectError(error.NoSpaceLeft, writeKexinit(&short, @splat(0), .empty, true));
 }
 
 test "an RSA host key is chosen when the server offers no ed25519" {
     var storage: [512]u8 = undefined;
     const payload = try writeServerKexinit(&storage, .{ .host_key = "rsa-sha2-256,rsa-sha2-512" });
-    const choice = try negotiate(try parseKexinit(payload));
+    const choice = try negotiate(try parseKexinit(payload), .empty);
     try testing.expectEqual(hostkey.Algorithm.rsa_sha2_512, choice.host_key);
 
     const both = try writeServerKexinit(&storage, .{ .host_key = "rsa-sha2-512,ssh-ed25519" });
-    const chosen = try negotiate(try parseKexinit(both));
+    const chosen = try negotiate(try parseKexinit(both), .empty);
     try testing.expectEqual(hostkey.Algorithm.ssh_ed25519, chosen.host_key);
+}
+
+test "known key types move their algorithms to the front of the host key list" {
+    var storage: [kexinit_bytes]u8 = undefined;
+    const rsa_first = try writeKexinit(&storage, @splat(0), .initOne(.rsa), true);
+    const parsed = try parseKexinit(rsa_first);
+    try testing.expectEqualStrings("rsa-sha2-512,rsa-sha2-256,ssh-ed25519", parsed.host_key.text);
+
+    const plain = "ssh-ed25519,rsa-sha2-512,rsa-sha2-256";
+    const none = try parseKexinit(try writeKexinit(&storage, @splat(0), .empty, true));
+    try testing.expectEqualStrings(plain, none.host_key.text);
+    const ed = try parseKexinit(try writeKexinit(&storage, @splat(0), .initOne(.ed25519), true));
+    try testing.expectEqualStrings(plain, ed.host_key.text);
+}
+
+test "negotiate follows the order the client wrote" {
+    var storage: [512]u8 = undefined;
+    const payload = try writeServerKexinit(&storage, .{ .host_key = "ssh-ed25519,rsa-sha2-512" });
+    const server = try parseKexinit(payload);
+    const plain = try negotiate(server, .empty);
+    try testing.expectEqual(hostkey.Algorithm.ssh_ed25519, plain.host_key);
+    const rsa_known = try negotiate(server, .initOne(.rsa));
+    try testing.expectEqual(hostkey.Algorithm.rsa_sha2_512, rsa_known.host_key);
 }

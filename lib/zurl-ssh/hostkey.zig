@@ -43,6 +43,9 @@ pub const KeyType = enum {
     rsa,
 };
 
+/// A set of key types.
+pub const KeyTypes = std.EnumSet(KeyType);
+
 /// The name of `t` in a key blob and in a `known_hosts` line.
 pub fn keyTypeName(t: KeyType) []const u8 {
     return switch (t) {
@@ -396,6 +399,10 @@ pub const Verifier = struct {
         key: PublicKey,
         blob: []const u8,
     ) TrustError!void,
+    /// The key types the caller already holds for `peer`. The transport
+    /// offers the matching host key algorithms first. Null means no
+    /// preference.
+    known_types: ?*const fn (ctx: ?*anyopaque, peer: Peer) KeyTypes = null,
 
     /// Asks the verifier about `key`.
     pub fn check(v: Verifier, peer: Peer, key: PublicKey, blob: []const u8) TrustError!void {
