@@ -41,6 +41,14 @@ const Fixture = struct {
     key: *privatekey.PrivateKey,
 
     fn start(auth: test_server.AuthScript, options: Authenticator.Options) !Fixture {
+        return startWithAlgs(auth, options, (test_server.Script{}).server_sig_algs);
+    }
+
+    fn startWithAlgs(
+        auth: test_server.AuthScript,
+        options: Authenticator.Options,
+        server_sig_algs: []const u8,
+    ) !Fixture {
         const key = try testing.allocator.create(privatekey.PrivateKey);
         errdefer testing.allocator.destroy(key);
         try privatekey.parse(key, testing.allocator, privatekey.test_plain_key, null);
@@ -55,7 +63,7 @@ const Fixture = struct {
 
         const server = try testing.allocator.create(test_server);
         errdefer testing.allocator.destroy(server);
-        try server.start(.{ .auth = script });
+        try server.start(.{ .auth = script, .server_sig_algs = server_sig_algs });
         errdefer server.stop();
 
         const endpoint = try testing.allocator.create(test_server.Endpoint);
@@ -643,6 +651,9 @@ const SideKey = struct {
     blob_storage: [64]u8 = undefined,
     blob_len: usize = 0,
     answer_name: []const u8 = "ssh-ed25519",
+    key_type: hostkey.KeyType = .ed25519,
+    fail: ?signer_seam.Error = null,
+    sign_calls: usize = 0,
 
     fn init(seed_byte: u8) !SideKey {
         const seed: [32]u8 = @splat(seed_byte);
@@ -657,7 +668,7 @@ const SideKey = struct {
     fn signer(k: *SideKey) Signer {
         return .{
             .ctx = k,
-            .key_type = .ed25519,
+            .key_type = k.key_type,
             .public_blob = k.blob_storage[0..k.blob_len],
             .sign = sign,
         };
@@ -670,6 +681,8 @@ const SideKey = struct {
         out: []u8,
     ) signer_seam.Error![]u8 {
         const k: *SideKey = @ptrCast(@alignCast(ctx.?));
+        k.sign_calls += 1;
+        if (k.fail) |err| return err;
         const signature = k.pair.sign(message, null) catch return error.SignatureFailed;
         var w: wire.Writer = .init(out);
         w.string(k.answer_name) catch return error.NoSpaceLeft;
@@ -724,4 +737,98 @@ test "more signers than the bound is refused before anything is sent" {
     // No handshake ran, so any send would have failed with another name.
     try testing.expectError(error.TooManySigners, f.authenticator.authenticate());
     try testing.expectEqual(@as(u64, 0), f.authenticator.counters.attempts);
+}
+
+test "a key that refuses to sign after PK_OK moves on to the next key" {
+    var f = try Fixture.start(
+        .{ .public_key = own_key, .methods = "publickey" },
+        .{ .user = "alice" },
+    );
+    defer f.stop();
+
+    var first = try SideKey.init(0x42);
+    first.fail = error.SignerRefused;
+    const signers = [_]Signer{ first.signer(), f.key.signer() };
+    f.authenticator.options.signers = &signers;
+
+    try f.run();
+    try testing.expect(f.authenticator.authenticated());
+    try testing.expectEqual(@as(usize, 1), first.sign_calls);
+    try testing.expectEqual(@as(u64, 2), f.authenticator.counters.public_key_keys_tried);
+}
+
+test "a key that cannot be reached for a signature moves on to the next key" {
+    var f = try Fixture.start(
+        .{ .public_key = own_key, .methods = "publickey" },
+        .{ .user = "alice" },
+    );
+    defer f.stop();
+
+    var first = try SideKey.init(0x42);
+    first.fail = error.SignerUnavailable;
+    const signers = [_]Signer{ first.signer(), f.key.signer() };
+    f.authenticator.options.signers = &signers;
+
+    try f.run();
+    try testing.expect(f.authenticator.authenticated());
+    try testing.expectEqual(@as(u64, 2), f.authenticator.counters.public_key_keys_tried);
+}
+
+test "a signature that failed stops the run and the next key is not tried" {
+    var f = try Fixture.start(
+        .{ .public_key = own_key, .methods = "publickey" },
+        .{ .user = "alice" },
+    );
+    defer f.stop();
+
+    var first = try SideKey.init(0x42);
+    first.fail = error.SignatureFailed;
+    const signers = [_]Signer{ first.signer(), f.key.signer() };
+    f.authenticator.options.signers = &signers;
+
+    try testing.expectError(error.SignatureFailed, f.run());
+    try testing.expectEqual(@as(u64, 1), f.authenticator.counters.public_key_keys_tried);
+}
+
+test "a key whose signed request the server refuses moves on to the next key" {
+    var f = try Fixture.start(
+        .{ .public_key = own_key, .methods = "publickey" },
+        .{ .user = "alice" },
+    );
+    defer f.stop();
+
+    // The fixture answers every query with PK_OK, so the first key is
+    // refused only after it signed.
+    var first = try SideKey.init(0x42);
+    const signers = [_]Signer{ first.signer(), f.key.signer() };
+    f.authenticator.options.signers = &signers;
+
+    try f.run();
+    try testing.expect(f.authenticator.authenticated());
+    try testing.expectEqual(@as(usize, 1), first.sign_calls);
+    try testing.expectEqual(@as(u64, 0), f.authenticator.counters.public_key_queries_refused);
+    try testing.expectEqual(@as(u64, 2), f.authenticator.counters.public_key_keys_tried);
+}
+
+test "an RSA key is skipped and counted when the server lists no rsa-sha2" {
+    var f = try Fixture.startWithAlgs(
+        .{ .public_key = own_key, .methods = "publickey" },
+        .{ .user = "alice" },
+        "ssh-ed25519,ssh-rsa",
+    );
+    defer f.stop();
+
+    var rsa_like = try SideKey.init(0x42);
+    rsa_like.key_type = .rsa;
+    const signers = [_]Signer{ rsa_like.signer(), f.key.signer() };
+    f.authenticator.options.signers = &signers;
+
+    try f.run();
+    try testing.expect(f.authenticator.authenticated());
+    try testing.expectEqual(@as(u64, 1), f.authenticator.counters.public_key_keys_skipped);
+    try testing.expectEqual(@as(u64, 1), f.authenticator.counters.public_key_keys_tried);
+    try testing.expectEqual(@as(usize, 0), rsa_like.sign_calls);
+    // The none request, one query and one signed request. The skipped key
+    // sent nothing.
+    try testing.expectEqual(@as(u64, 3), f.authenticator.counters.attempts);
 }

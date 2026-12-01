@@ -28,14 +28,13 @@
 //! answer is a named refusal.
 //!
 //! **RSA is not a limit on this path.** The agent signs, so an RSA key in
-//! the agent would work if the filter here were widened to name it. The
-//! signer adapter of `zurl_ssh.AgentClient` asks for ed25519 signatures
-//! only, so the filter stays at `ssh-ed25519` until it asks for the
-//! `rsa-sha2` flags too.
+//! the agent works with the `rsa-sha2` flags, and the filter here names
+//! `ssh-rsa` and `ssh-ed25519` keys.
 
 const std = @import("std");
 
 const hostkey = @import("hostkey.zig");
+const signer_seam = @import("signer.zig");
 const wire = @import("wire.zig");
 
 /// The environment variable that names the agent's socket, by the
@@ -133,8 +132,8 @@ pub const max_sign_data_bytes = 8192;
 ///
 /// The blob is the form of RFC 4253 section 6.6: the algorithm name and
 /// then the signature, each as a string. An `ssh-ed25519` blob is 83
-/// bytes. An RSA-4096 one is near 530.
-pub const max_signature_bytes = 2048;
+/// bytes. An RSA one is as long as its modulus, up to `rsa.max_modulus_bytes`.
+pub const max_signature_bytes = signer_seam.max_signature_bytes;
 
 /// Why a request could not be built.
 pub const BuildError = wire.WriteError || error{
@@ -267,15 +266,17 @@ pub const Identity = struct {
         return r.string() catch null;
     }
 
+    /// The type of this key, or null when this build cannot sign with it.
+    pub fn keyType(identity: Identity) ?hostkey.KeyType {
+        const name = identity.algorithm() orelse return null;
+        return hostkey.keyTypeFromName(name);
+    }
+
     /// Whether this build can sign with a key of this type.
     ///
-    /// True for `ssh-ed25519` and nothing else. `zurl_ssh.privatekey` signs
-    /// with RSA keys as well, and the adapter of `zurl_ssh.AgentClient`
-    /// signs for `ssh-ed25519` only, so an RSA identity handed to it would
-    /// fail at the signature. Widen this with the adapter.
+    /// True for `ssh-ed25519` and `ssh-rsa`.
     pub fn usable(identity: Identity) bool {
-        const name = identity.algorithm() orelse return false;
-        return hostkey.keyTypeFromName(name) == .ed25519;
+        return identity.keyType() != null;
     }
 };
 
@@ -302,7 +303,7 @@ pub const Iterator = struct {
     /// The first identity this build can sign with.
     ///
     /// **A key of another type is walked past and never refused.** An
-    /// agent commonly holds an RSA key beside an `ssh-ed25519` one, and a
+    /// agent commonly holds an ECDSA key beside an `ssh-ed25519` one, and a
     /// client that stopped at the first name it did not know would fail
     /// for a user whose agent is set up correctly. A blob that does not
     /// parse is walked past for the same reason: this build was never
@@ -402,6 +403,16 @@ fn ed25519Blob(out: []u8, filler: u8) ![]u8 {
     return w.written();
 }
 
+/// The blob of a key type this build cannot sign with, short enough for a
+/// test.
+fn ecdsaBlob(out: []u8) ![]u8 {
+    var w: wire.Writer = .init(out);
+    try w.string("ecdsa-sha2-nistp256");
+    try w.string("nistp256");
+    try w.string("point");
+    return w.written();
+}
+
 /// The blob of an `ssh-rsa` public key, short enough for a test and shaped
 /// the way RFC 4253 section 6.6 shapes one.
 fn rsaBlob(out: []u8) ![]u8 {
@@ -474,12 +485,12 @@ test "a key blob or a payload past its bound is refused and nothing is built" {
     );
 }
 
-test "an answer holding an RSA key and an ed25519 key gives back the ed25519 one" {
+test "an answer holding an ECDSA key and an ed25519 key gives back the ed25519 one" {
     // **The whole reason the filter exists.** A person whose agent holds
-    // an RSA key beside an `ssh-ed25519` one still logs in, and a client
+    // an ECDSA key beside an `ssh-ed25519` one still logs in, and a client
     // that refused at the first name it did not know would not.
     var rsa_storage: [64]u8 = undefined;
-    const rsa = try rsaBlob(&rsa_storage);
+    const rsa = try ecdsaBlob(&rsa_storage);
     var ed_storage: [64]u8 = undefined;
     const ed = try ed25519Blob(&ed_storage, 0x22);
 
@@ -495,7 +506,7 @@ test "an answer holding an RSA key and an ed25519 key gives back the ed25519 one
 
 test "an answer holding no usable key is a named refusal and not an empty success" {
     var rsa_storage: [64]u8 = undefined;
-    const rsa = try rsaBlob(&rsa_storage);
+    const rsa = try ecdsaBlob(&rsa_storage);
 
     var answer_storage: [256]u8 = undefined;
     const answer = try identitiesAnswer(&answer_storage, &.{rsa});
@@ -625,4 +636,17 @@ test "a signature blob longer than the bound is refused by its own name" {
 
 test "the socket variable is named here and read nowhere in this package" {
     try testing.expectEqualStrings("SSH_AUTH_SOCK", auth_socket_variable);
+}
+
+test "an ssh-rsa key and an ssh-ed25519 key are both usable" {
+    var rsa_storage: [64]u8 = undefined;
+    var ed_storage: [64]u8 = undefined;
+    var other_storage: [64]u8 = undefined;
+    const rsa: Identity = .{ .key_blob = try rsaBlob(&rsa_storage), .comment = "" };
+    const ed: Identity = .{ .key_blob = try ed25519Blob(&ed_storage, 0x44), .comment = "" };
+    const other: Identity = .{ .key_blob = try ecdsaBlob(&other_storage), .comment = "" };
+    try testing.expectEqual(@as(?hostkey.KeyType, .rsa), rsa.keyType());
+    try testing.expect(rsa.usable());
+    try testing.expect(ed.usable());
+    try testing.expect(!other.usable());
 }

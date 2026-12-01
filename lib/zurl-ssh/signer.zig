@@ -12,7 +12,7 @@
 //!
 //! - `zurl_ssh.privatekey.PrivateKey.signer`, for a key this process read
 //!   off disk and holds in its own memory.
-//! - `zurl_ssh.AgentClient.signer`, for a key an agent holds and this
+//! - `zurl_ssh.AgentClient.signers`, for the keys an agent holds and this
 //!   process never sees.
 //!
 //! **The error set is small on purpose.** A signature either happened or
@@ -30,7 +30,8 @@ const rsa = @import("rsa.zig");
 /// Why a signature was not made.
 pub const Error = error{
     /// The signer holds the key and the signature itself did not come
-    /// out.
+    /// out, or it was asked for an algorithm of another key type, or it
+    /// answered with another algorithm than the one asked for.
     SignatureFailed,
     /// The signer has the key and would not use it. An agent that
     /// answered `SSH_AGENT_FAILURE` lands here, which
@@ -38,7 +39,8 @@ pub const Error = error{
     /// does not hold, for flags it does not support, and for a user who
     /// would not confirm.
     ///
-    /// **A refusal, and never a fault to retry.**
+    /// **A refusal, and never a fault to retry.** The authenticator moves
+    /// on to the next key, and so for `SignerUnavailable`.
     SignerRefused,
     /// The signer could not be reached at all, or it answered something
     /// this build could not read. A socket that closed lands here.
@@ -62,7 +64,7 @@ pub const Error = error{
 /// what the server accepts.
 ///
 /// Both slices must outlive the signer. A `PrivateKey` owns its own, and
-/// an `AgentClient` keeps the blob it chose in its own storage.
+/// an `AgentClient` keeps the blob of each key in its own storage.
 pub const Signer = struct {
     /// Passed back to `sign`.
     ctx: ?*anyopaque = null,

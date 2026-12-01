@@ -98,21 +98,22 @@ pub const Options = struct {
     /// The password for `password` and `keyboard-interactive`, or null.
     /// **The caller owns it and wipes it.**
     password: ?[]const u8 = null,
-    /// Something that signs for the user without this process holding a
-    /// key, which is an SSH agent today. Null to sign with a key on disk.
+    /// Things that sign for the user without this process holding the key,
+    /// which is an SSH agent today, tried in this order before any key
+    /// file.
     ///
     /// **This is the door an agent comes through.** `zurl_ssh.AgentClient`
-    /// hands one out with `signer()`, and the authenticator below runs the
-    /// same code for it as for a key this process loaded, because
-    /// `zurl_ssh.signer.Signer` is the one shape both answer.
+    /// hands out one signer for each key with `signers()`, and the
+    /// authenticator below runs the same code for them as for a key this
+    /// process loaded, because `zurl_ssh.signer.Signer` is the one shape
+    /// both answer. The caller owns the slice and it must outlive `open`.
     ///
-    /// **A caller that sets this reads no key file at all.** The key
-    /// location and the passphrase are left alone, and `key_required` is
-    /// not consulted, because the question it asks is about a file this
-    /// connection never opens. Naming a signer and a key path together is
-    /// `error.TwoPublicKeySigners` rather than a quiet pick of one, the
-    /// same refusal `zurl_ssh.Authenticator` makes.
-    signer: ?signer_seam.Signer = null,
+    /// **A caller that sets this reads a key file only when it names a
+    /// path in `key_location`.** The default search is skipped, and
+    /// `key_required` is not consulted, because the question it asks is
+    /// about a file this connection never opens. A named file is tried
+    /// after the signers.
+    signers: []const signer_seam.Signer = &.{},
     /// Where the private key is. See `zurl_ssh.keyfile`.
     key_location: keyfile.Location = .{},
     /// The passphrase for an encrypted key, or null. **The caller owns it
@@ -156,11 +157,7 @@ pub const Error =
     Authenticator.Error ||
     Channel.InitError ||
     Channel.Error ||
-    keyfile.LoadError ||
-    error{
-        /// `Options.signer` and a key path or passphrase were both set.
-        TwoPublicKeySigners,
-    };
+    keyfile.LoadError;
 
 /// Which step stopped.
 ///
@@ -237,20 +234,6 @@ started: struct {
 /// **`phase` says which step stopped**, and it is set before each one, so
 /// a caller reads it after a failure and never has to guess.
 pub fn open(c: *Client, gpa: std.mem.Allocator, io: Io, options: Options) Error!void {
-    // **Before the dial, because this asks nothing of the network.** A
-    // caller that named a signer and a key file gave two answers to one
-    // question, and the two can name two different keys. Picking one
-    // quietly would log in as somebody the caller did not name.
-    //
-    // `Authenticator.authenticate` keeps the same rule for the same pair.
-    // This one is here as well so the refusal costs no socket: a fault a
-    // caller can see by reading its own arguments must not wait on a
-    // connection to a host that may not answer.
-    if (options.signer != null) {
-        if (options.key_location.path != null) return error.TwoPublicKeySigners;
-        if (options.key_passphrase != null) return error.TwoPublicKeySigners;
-    }
-
     c.allocator = gpa;
     c.io = io;
     c.key = null;
@@ -323,18 +306,19 @@ pub fn open(c: *Client, gpa: std.mem.Allocator, io: Io, options: Options) Error!
     // **The key is loaded after the handshake and not before it.** A
     // passphrase that a user typed for a host whose key does not check out
     // is a passphrase spent for nothing, and the load reads a file.
-    // **A signer means no key file is read at all.** Something else holds
-    // the key, so a default name on this disk must not decide whether the
-    // connection starts. The pair that contradicts itself was refused at
-    // the top of `open`, before the dial.
+    // **Signers alone mean no key file is read.** Something else holds the
+    // keys, so a default name on this disk must not decide whether the
+    // connection starts. A path the caller named is read and tried after
+    // the signers.
     //
-    // `key_required` is not consulted here either: it asks whether a
-    // missing key file stops the connection, and a caller that brought a
-    // signer is not answering that question.
+    // `key_required` is not consulted without a path either: it asks
+    // whether a missing key file stops the connection, and a caller that
+    // brought signers is not answering that question.
     var loaded: privatekey.PrivateKey = undefined;
-    if (options.signer != null) {
+    const read_key = options.signers.len == 0 or options.key_location.path != null;
+    if (!read_key) {
         // Nothing to load, and nothing to skip over either. `key` stays
-        // null and `signer` below is what signs.
+        // null and `signers` below is what signs.
     } else if (keyfile.load(
         &loaded,
         gpa,
@@ -376,7 +360,7 @@ pub fn open(c: *Client, gpa: std.mem.Allocator, io: Io, options: Options) Error!
     c.authenticator.init(&c.transport, .{
         .user = options.user,
         .key = if (c.key) |*held| held else null,
-        .signers = if (options.signer) |*held| held[0..1] else &.{},
+        .signers = options.signers,
         .password = options.password,
         .banner = options.banner,
     });

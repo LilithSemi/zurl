@@ -23,8 +23,11 @@ const std = @import("std");
 
 const AgentClient = @import("AgentClient.zig");
 const Authenticator = @import("Authenticator.zig");
+const Client = @import("Client.zig");
 const Transport = @import("Transport.zig");
 const agent = @import("agent.zig");
+const hostkey = @import("hostkey.zig");
+const privatekey = @import("privatekey.zig");
 const signer_seam = @import("signer.zig");
 const test_server = @import("test_server.zig");
 const wire = @import("wire.zig");
@@ -33,9 +36,13 @@ const Ed25519 = std.crypto.sign.Ed25519;
 const testing = std.testing;
 const Signer = signer_seam.Signer;
 
-/// The seed of the key the agent fixture signs with. A constant, so every
-/// run offers the same public key and a test can pin its blob.
-const agent_key_seed: [Ed25519.KeyPair.seed_length]u8 = @splat(0x71);
+/// How many ed25519 keys the agent fixture can hold.
+const max_ed_keys = 20;
+
+/// The seed of the first ed25519 key the agent fixture signs with. A
+/// constant, so every run offers the same public key and a test can pin its
+/// blob. Key `i` adds `i` to every byte.
+const agent_key_seed_byte = 0x71;
 
 /// How long a test waits for the agent fixture to answer.
 const test_stall: std.Io.Timeout = .{
@@ -44,21 +51,33 @@ const test_stall: std.Io.Timeout = .{
 
 /// What one run of the agent fixture answers with.
 const Script = struct {
-    /// Whether to list an RSA key in front of the `ssh-ed25519` one.
+    /// Whether to list an RSA key in front of the `ssh-ed25519` ones.
     ///
     /// **True is the case that matters.** A person whose agent holds an
     /// RSA key beside an `ssh-ed25519` one must still log in.
     list_rsa_first: bool = true,
-    /// Whether to list the `ssh-ed25519` key at all.
+    /// Whether to list the `ssh-ed25519` keys at all.
     list_ed25519: bool = true,
+    /// How many `ssh-ed25519` keys to list.
+    ed25519_count: usize = 1,
+    /// Whether to list a key of a type this build cannot use, in front of
+    /// everything else.
+    list_unusable: bool = false,
     /// Answer `SSH_AGENT_FAILURE` to the identities request.
     refuse_identities: bool = false,
     /// Answer `SSH_AGENT_FAILURE` to the sign request.
     refuse_sign: bool = false,
+    /// Name this algorithm in every signature blob, whatever was asked.
+    answer_name: ?[]const u8 = null,
     /// Write a length field that claims more than the body holds, then
     /// close. A client that trusted the length would read past its own
     /// buffer or hang.
     lie_about_length: bool = false,
+    /// List an `ssh-rsa` blob over `AgentClient.max_key_blob_bytes` in front
+    /// of everything else.
+    list_oversize: bool = false,
+    /// Claim one more key than the answer holds.
+    claim_extra_key: bool = false,
     /// Close the socket without answering anything at all.
     close_at_once: bool = false,
 };
@@ -67,21 +86,22 @@ const Script = struct {
 ///
 /// **This is a test fixture and not a product.** It answers
 /// `SSH_AGENTC_REQUEST_IDENTITIES` and `SSH_AGENTC_SIGN_REQUEST` and
-/// nothing else, and it holds one key with no passphrase and no
-/// constraint.
+/// nothing else, and it holds keys with no passphrase and no constraint.
 ///
 /// **Must not move once `start` has run.** The task holds a pointer to it.
 const FakeAgent = struct {
     server: std.Io.net.Server,
     task: std.Io.Future(void),
     script: Script,
-    key: Ed25519.KeyPair,
-    key_blob_storage: [128]u8,
-    key_blob_len: usize,
+    rsa_key: privatekey.PrivateKey,
+    ed_keys: [max_ed_keys]Ed25519.KeyPair,
+    ed_blob_storage: [max_ed_keys][64]u8,
+    ed_blob_len: usize,
     path_storage: [128]u8,
     path_len: usize,
     signed_storage: [4096]u8,
     signed_len: usize,
+    last_flags: ?u32,
     failure: ?[]const u8,
     finished: std.atomic.Value(bool),
 
@@ -103,12 +123,18 @@ const FakeAgent = struct {
         errdefer a.server.deinit(testing.io);
 
         a.script = script;
-        a.key = try Ed25519.KeyPair.generateDeterministic(agent_key_seed);
-        var blob: wire.Writer = .init(&a.key_blob_storage);
-        try blob.string("ssh-ed25519");
-        try blob.string(&a.key.public_key.toBytes());
-        a.key_blob_len = blob.written().len;
+        try privatekey.parse(&a.rsa_key, testing.allocator, privatekey.test_rsa_key, null);
+        errdefer a.rsa_key.deinit();
+        for (&a.ed_keys, &a.ed_blob_storage, 0..) |*key, *storage, i| {
+            const seed: [Ed25519.KeyPair.seed_length]u8 = @splat(agent_key_seed_byte + @as(u8, @intCast(i)));
+            key.* = try Ed25519.KeyPair.generateDeterministic(seed);
+            var blob: wire.Writer = .init(storage);
+            try blob.string("ssh-ed25519");
+            try blob.string(&key.public_key.toBytes());
+            a.ed_blob_len = blob.written().len;
+        }
         a.signed_len = 0;
+        a.last_flags = null;
         a.failure = null;
         a.finished = .init(false);
 
@@ -123,14 +149,24 @@ const FakeAgent = struct {
     fn stop(a: *FakeAgent) void {
         a.task.cancel(testing.io);
         a.server.deinit(testing.io);
+        a.rsa_key.deinit();
     }
 
     fn path(a: *const FakeAgent) []const u8 {
         return a.path_storage[0..a.path_len];
     }
 
+    /// The blob of the first `ssh-ed25519` key.
     fn keyBlob(a: *const FakeAgent) []const u8 {
-        return a.key_blob_storage[0..a.key_blob_len];
+        return a.edBlob(0);
+    }
+
+    fn edBlob(a: *const FakeAgent, index: usize) []const u8 {
+        return a.ed_blob_storage[index][0..a.ed_blob_len];
+    }
+
+    fn rsaBlob(a: *const FakeAgent) []const u8 {
+        return a.rsa_key.publicBlob();
     }
 
     /// The bytes the client asked to have signed, byte for byte.
@@ -177,12 +213,13 @@ const FakeAgent = struct {
                 .request_identities => try a.answerIdentities(&writer),
                 .sign_request => {
                     const asked_blob = try r.string();
-                    if (!std.mem.eql(u8, asked_blob, a.keyBlob())) return error.WrongKeyAsked;
                     const data = try r.string();
+                    const flags = try r.uint32();
                     if (data.len > a.signed_storage.len) return error.SignDataTooLong;
                     @memcpy(a.signed_storage[0..data.len], data);
                     a.signed_len = data.len;
-                    try a.answerSignature(&writer, data);
+                    a.last_flags = flags;
+                    try a.answerSignature(&writer, asked_blob, data, flags);
                 },
                 else => return error.UnknownRequest,
             }
@@ -196,28 +233,45 @@ const FakeAgent = struct {
     fn answerIdentities(a: *FakeAgent, writer: *std.Io.net.Stream.Writer) !void {
         if (a.script.refuse_identities) return a.sendFailure(writer);
 
-        var storage: [1024]u8 = undefined;
+        var storage: [8192]u8 = undefined;
         var w: wire.Writer = .init(&storage);
         try w.uint32(0);
         const body_at = w.at;
         try w.byte(@backingInt(agent.Id.identities_answer));
 
-        var count: u32 = 0;
+        const ed_count: usize = if (a.script.list_ed25519) a.script.ed25519_count else 0;
+        var count: usize = ed_count;
         if (a.script.list_rsa_first) count += 1;
-        if (a.script.list_ed25519) count += 1;
-        try w.uint32(count);
+        if (a.script.list_unusable) count += 1;
+        if (a.script.list_oversize) count += 1;
+        if (a.script.claim_extra_key) count += 1;
+        try w.uint32(@intCast(count));
 
-        if (a.script.list_rsa_first) {
-            var rsa_storage: [256]u8 = undefined;
-            var rsa: wire.Writer = .init(&rsa_storage);
-            try rsa.string("ssh-rsa");
-            try rsa.mpint(&.{ 0x01, 0x00, 0x01 });
-            try rsa.mpint(&.{ 0xde, 0xad, 0xbe, 0xef });
-            try w.string(rsa.written());
-            try w.string("an RSA key the client must walk past");
+        if (a.script.list_oversize) {
+            const filler: [AgentClient.max_key_blob_bytes]u8 = @splat(0);
+            var big_storage: [AgentClient.max_key_blob_bytes + 512]u8 = undefined;
+            var big: wire.Writer = .init(&big_storage);
+            try big.string("ssh-rsa");
+            try big.string(&filler);
+            try w.string(big.written());
+            try w.string("a blob too long to keep");
         }
-        if (a.script.list_ed25519) {
-            try w.string(a.keyBlob());
+
+        if (a.script.list_unusable) {
+            var other_storage: [64]u8 = undefined;
+            var other: wire.Writer = .init(&other_storage);
+            try other.string("ecdsa-sha2-nistp256");
+            try other.string("nistp256");
+            try other.string("point");
+            try w.string(other.written());
+            try w.string("a key type the client must walk past");
+        }
+        if (a.script.list_rsa_first) {
+            try w.string(a.rsaBlob());
+            try w.string("an RSA key");
+        }
+        for (0..ed_count) |i| {
+            try w.string(a.edBlob(i));
             try w.string("the key the agent signs with");
         }
 
@@ -227,21 +281,42 @@ const FakeAgent = struct {
     fn answerSignature(
         a: *FakeAgent,
         writer: *std.Io.net.Stream.Writer,
+        asked_blob: []const u8,
         data: []const u8,
+        flags: u32,
     ) !void {
         if (a.script.refuse_sign) return a.sendFailure(writer);
 
-        var storage: [256]u8 = undefined;
+        var blob_storage: [signer_seam.max_signature_bytes]u8 = undefined;
+        var blob: wire.Writer = .init(&blob_storage);
+
+        if (std.mem.eql(u8, asked_blob, a.rsaBlob())) {
+            const algorithm: hostkey.Algorithm = switch (flags) {
+                agent.Flags.rsa_sha2_512 => .rsa_sha2_512,
+                agent.Flags.rsa_sha2_256 => .rsa_sha2_256,
+                else => return a.sendFailure(writer),
+            };
+            var signed_storage: [signer_seam.max_signature_bytes]u8 = undefined;
+            const signer = a.rsa_key.signer();
+            const signed = try signer.sign(signer.ctx, algorithm, data, &signed_storage);
+            var sr: wire.Reader = .init(signed);
+            _ = try sr.string();
+            try blob.string(a.script.answer_name orelse hostkey.name(algorithm));
+            try blob.string(try sr.string());
+        } else {
+            const key = for (&a.ed_keys, 0..) |*key, i| {
+                if (std.mem.eql(u8, asked_blob, a.edBlob(i))) break key;
+            } else return error.WrongKeyAsked;
+            if (flags != agent.Flags.none) return a.sendFailure(writer);
+            try blob.string(a.script.answer_name orelse "ssh-ed25519");
+            try blob.string(&(try key.sign(data, null)).toBytes());
+        }
+
+        var storage: [signer_seam.max_signature_bytes + 64]u8 = undefined;
         var w: wire.Writer = .init(&storage);
         try w.uint32(0);
         const body_at = w.at;
         try w.byte(@backingInt(agent.Id.sign_response));
-
-        var blob_storage: [128]u8 = undefined;
-        var blob: wire.Writer = .init(&blob_storage);
-        try blob.string("ssh-ed25519");
-        const signature = try a.key.sign(data, null);
-        try blob.string(&signature.toBytes());
         try w.string(blob.written());
 
         return a.frameAndSend(writer, w.written(), body_at);
@@ -307,32 +382,44 @@ const Fixture = struct {
     }
 };
 
-test "an agent holding an RSA key and an ed25519 key gives back the ed25519 one" {
+test "an agent holding an RSA key and an ed25519 key keeps both in agent order" {
     var f = try Fixture.start(.{});
     defer f.stop();
 
-    const chosen = try f.client.selectIdentity();
-    try testing.expectEqualSlices(u8, f.fake.keyBlob(), chosen.key_blob);
-    try testing.expectEqualStrings("the key the agent signs with", chosen.comment);
+    try testing.expectEqual(@as(usize, 2), try f.client.listIdentities());
+    const signers = f.client.signers();
+    try testing.expectEqual(@as(usize, 2), signers.len);
+    try testing.expectEqual(hostkey.KeyType.rsa, signers[0].key_type);
+    try testing.expectEqualSlices(u8, f.fake.rsaBlob(), signers[0].public_blob);
+    try testing.expectEqual(hostkey.KeyType.ed25519, signers[1].key_type);
+    try testing.expectEqualSlices(u8, f.fake.keyBlob(), signers[1].public_blob);
+
+    try testing.expectEqual(@as(u64, 2), f.client.counters.identities_seen);
+    try testing.expectEqual(@as(u64, 0), f.client.counters.identities_skipped);
+}
+
+test "a key type this build cannot sign with is walked past and counted" {
+    var f = try Fixture.start(.{ .list_unusable = true });
+    defer f.stop();
 
     // **The recovery is counted and not silent.** One key was walked past,
     // and a caller that wonders why a login failed can read that.
-    try testing.expectEqual(@as(u64, 2), f.client.counters.identities_seen);
+    try testing.expectEqual(@as(usize, 2), try f.client.listIdentities());
+    try testing.expectEqual(@as(u64, 3), f.client.counters.identities_seen);
     try testing.expectEqual(@as(u64, 1), f.client.counters.identities_skipped);
-
-    const signer = f.client.signer().?;
-    try testing.expectEqual(hostkey.KeyType.ed25519, signer.key_type);
-    try testing.expectEqualSlices(u8, f.fake.keyBlob(), signer.public_blob);
 }
 
 test "an agent holding no key this build can use is a named refusal" {
-    var f = try Fixture.start(.{ .list_ed25519 = false });
+    var f = try Fixture.start(.{
+        .list_rsa_first = false,
+        .list_ed25519 = false,
+        .list_unusable = true,
+    });
     defer f.stop();
 
-    try testing.expectError(error.NoUsableIdentity, f.client.selectIdentity());
-    // Null and not a signer with no key behind it, so no `publickey`
-    // attempt is ever offered.
-    try testing.expectEqual(@as(?@TypeOf(f.client.signer().?), null), f.client.signer());
+    try testing.expectError(error.NoUsableIdentity, f.client.listIdentities());
+    // No signer at all, so no `publickey` attempt is ever offered.
+    try testing.expectEqual(@as(usize, 0), f.client.signers().len);
     try testing.expectEqual(@as(?AgentClient.Error, error.NoUsableIdentity), f.client.fault);
 }
 
@@ -340,26 +427,95 @@ test "an agent that refuses the identities request is a named refusal" {
     var f = try Fixture.start(.{ .refuse_identities = true });
     defer f.stop();
 
-    try testing.expectError(error.AgentRefused, f.client.selectIdentity());
+    try testing.expectError(error.AgentRefused, f.client.listIdentities());
+}
+
+test "more usable keys than the limit keep the limit and count the rest" {
+    var f = try Fixture.start(.{
+        .list_rsa_first = false,
+        .ed25519_count = 20,
+    });
+    defer f.stop();
+
+    try testing.expectEqual(@as(usize, AgentClient.max_identities_held), try f.client.listIdentities());
+    const held = AgentClient.max_identities_held;
+    try testing.expectEqual(@as(u64, 20 - held), f.client.counters.identities_over_limit);
+    const signers = f.client.signers();
+    try testing.expectEqualSlices(u8, f.fake.edBlob(0), signers[0].public_blob);
+    try testing.expectEqualSlices(u8, f.fake.edBlob(held - 1), signers[held - 1].public_blob);
 }
 
 test "a signature the agent refuses reaches the caller by name" {
-    var f = try Fixture.start(.{ .refuse_sign = true });
+    var f = try Fixture.start(.{ .list_rsa_first = false, .refuse_sign = true });
     defer f.stop();
 
-    _ = try f.client.selectIdentity();
+    _ = try f.client.listIdentities();
     var out: [signer_seam.max_signature_bytes]u8 = undefined;
-    try testing.expectError(error.AgentRefused, f.client.sign("a message", &out));
-    try testing.expectEqual(@as(u64, 1), f.client.counters.sign_refusals);
-
-    // Through the signer seam the same refusal is `SignerRefused`, and
-    // the name of what happened stays readable in `fault`.
-    const signer = f.client.signer().?;
+    const signer = f.client.signers()[0];
+    // Through the signer seam the refusal is `SignerRefused`, and the name
+    // of what happened stays readable in `fault`.
     try testing.expectError(
         error.SignerRefused,
         signer.sign(signer.ctx, .ssh_ed25519, "a message", &out),
     );
+    try testing.expectEqual(@as(u64, 1), f.client.counters.sign_refusals);
     try testing.expectEqual(@as(?AgentClient.Error, error.AgentRefused), f.client.fault);
+}
+
+test "an RSA sign request carries the flag that agrees with the algorithm" {
+    var f = try Fixture.start(.{});
+    defer f.stop();
+
+    _ = try f.client.listIdentities();
+    var out: [signer_seam.max_signature_bytes]u8 = undefined;
+
+    const rsa_signer = f.client.signers()[0];
+    var blob = try rsa_signer.sign(rsa_signer.ctx, .rsa_sha2_512, "a message", &out);
+    try testing.expectEqual(@as(?u32, agent.Flags.rsa_sha2_512), f.fake.last_flags);
+    var r: wire.Reader = .init(blob);
+    try testing.expectEqualStrings("rsa-sha2-512", try r.string());
+
+    blob = try rsa_signer.sign(rsa_signer.ctx, .rsa_sha2_256, "a message", &out);
+    try testing.expectEqual(@as(?u32, agent.Flags.rsa_sha2_256), f.fake.last_flags);
+    r = .init(blob);
+    try testing.expectEqualStrings("rsa-sha2-256", try r.string());
+
+    const ed_signer = f.client.signers()[1];
+    _ = try ed_signer.sign(ed_signer.ctx, .ssh_ed25519, "a message", &out);
+    try testing.expectEqual(@as(?u32, agent.Flags.none), f.fake.last_flags);
+}
+
+test "an algorithm of another key type is a failed signature and sends nothing" {
+    var f = try Fixture.start(.{});
+    defer f.stop();
+
+    _ = try f.client.listIdentities();
+    var out: [signer_seam.max_signature_bytes]u8 = undefined;
+    const rsa_signer = f.client.signers()[0];
+    const ed_signer = f.client.signers()[1];
+    try testing.expectError(
+        error.SignatureFailed,
+        rsa_signer.sign(rsa_signer.ctx, .ssh_ed25519, "a message", &out),
+    );
+    try testing.expectError(
+        error.SignatureFailed,
+        ed_signer.sign(ed_signer.ctx, .rsa_sha2_512, "a message", &out),
+    );
+    try testing.expectEqual(@as(u64, 0), f.client.counters.sign_requests);
+}
+
+test "a signature that names another algorithm than the one asked for is refused" {
+    var f = try Fixture.start(.{ .answer_name = "rsa-sha2-256" });
+    defer f.stop();
+
+    _ = try f.client.listIdentities();
+    var out: [signer_seam.max_signature_bytes]u8 = undefined;
+    const rsa_signer = f.client.signers()[0];
+    try testing.expectError(
+        error.SignatureFailed,
+        rsa_signer.sign(rsa_signer.ctx, .rsa_sha2_512, "a message", &out),
+    );
+    try testing.expectEqual(@as(?AgentClient.Error, error.AgentWrongAlgorithm), f.client.fault);
 }
 
 test "an answer whose length runs past what arrives is refused and never read past" {
@@ -369,8 +525,7 @@ test "an answer whose length runs past what arrives is refused and never read pa
     var f = try Fixture.start(.{ .lie_about_length = true });
     defer f.stop();
 
-    const answered = f.client.selectIdentity();
-    try testing.expectError(error.EndOfStream, answered);
+    try testing.expectError(error.EndOfStream, f.client.listIdentities());
 }
 
 test "an agent that closes without answering is refused and does not hang" {
@@ -382,7 +537,7 @@ test "an agent that closes without answering is refused and does not hang" {
     // run and a clean end on another, so the test names the set and not
     // one member of it. What it proves is that the client stops with an
     // error rather than waiting out its stall bound.
-    if (f.client.selectIdentity()) |_| {
+    if (f.client.listIdentities()) |_| {
         return error.TestExpectedRefusal;
     } else |err| switch (err) {
         error.EndOfStream, error.ReadFailed, error.WriteFailed => {},
@@ -398,18 +553,82 @@ test "a request before connect, and one after close, are refused by name" {
     // `connect` is what sets this, so a value that never connected is
     // set by hand here and nowhere else.
     client.connected = false;
-    client.key_blob_len = 0;
+    client.held_len = 0;
     client.fault = null;
     client.counters = .{};
-    try testing.expectError(error.AgentNotConnected, client.selectIdentity());
+    try testing.expectError(error.AgentNotConnected, client.listIdentities());
 
     var f = try Fixture.start(.{});
     defer f.stop();
-    _ = try f.client.selectIdentity();
+    _ = try f.client.listIdentities();
     f.client.close();
     var out: [signer_seam.max_signature_bytes]u8 = undefined;
-    try testing.expectError(error.AgentNotConnected, f.client.sign("a message", &out));
+    const signer = f.client.signers()[1];
+    try testing.expectError(
+        error.SignerUnavailable,
+        signer.sign(signer.ctx, .ssh_ed25519, "a message", &out),
+    );
+    try testing.expectEqual(@as(?AgentClient.Error, error.AgentNotConnected), f.client.fault);
 }
+
+/// An SSH fixture server with its transport and authenticator, for the
+/// tests that go through `Authenticator` and not `Client`.
+const Login = struct {
+    server: *test_server,
+    endpoint: *test_server.Endpoint,
+    transport: *Transport,
+    authenticator: *Authenticator,
+
+    fn start(auth: test_server.AuthScript, signers: []const Signer) !Login {
+        const server = try testing.allocator.create(test_server);
+        errdefer testing.allocator.destroy(server);
+        try server.start(.{ .auth = auth });
+        errdefer server.stop();
+
+        const endpoint = try testing.allocator.create(test_server.Endpoint);
+        errdefer testing.allocator.destroy(endpoint);
+        try endpoint.connect(server.port());
+        errdefer endpoint.close();
+
+        const transport = try testing.allocator.create(Transport);
+        errdefer testing.allocator.destroy(transport);
+        try transport.init(testing.allocator, testing.io, endpoint.channel(), .{
+            .peer = .{ .host = "fixture.test", .port = 22 },
+            .verifier = server.verifier(),
+        });
+        errdefer transport.deinit();
+
+        const authenticator = try testing.allocator.create(Authenticator);
+        errdefer testing.allocator.destroy(authenticator);
+        authenticator.init(transport, .{ .user = "alice", .signers = signers });
+
+        return .{
+            .server = server,
+            .endpoint = endpoint,
+            .transport = transport,
+            .authenticator = authenticator,
+        };
+    }
+
+    fn stop(l: Login) void {
+        l.authenticator.deinit();
+        testing.allocator.destroy(l.authenticator);
+        l.transport.deinit();
+        testing.allocator.destroy(l.transport);
+        l.endpoint.close();
+        testing.allocator.destroy(l.endpoint);
+        l.server.stop();
+        testing.allocator.destroy(l.server);
+    }
+
+    fn run(l: Login) !void {
+        try l.transport.handshake();
+        errdefer if (l.server.failure) |name| {
+            std.debug.print("\nthe fixture failed first: {s}\n", .{name});
+        };
+        try l.authenticator.authenticate();
+    }
+};
 
 test "a publickey login completes with the signature the agent returned" {
     // **The test the whole file is for.** The client holds no private
@@ -417,82 +636,91 @@ test "a publickey login completes with the signature the agent returned" {
     // asks the agent for a signature over the blob of RFC 4252 section 7,
     // and the SSH fixture checks that signature against the blob the
     // request offered.
-    var f = try Fixture.start(.{});
+    var f = try Fixture.start(.{ .list_rsa_first = false });
     defer f.stop();
 
-    const chosen = try f.client.selectIdentity();
+    _ = try f.client.listIdentities();
 
-    const server = try testing.allocator.create(test_server);
-    defer testing.allocator.destroy(server);
-    try server.start(.{ .auth = .{
-        .user = "alice",
-        .public_key = chosen.key_blob,
-        .methods = "publickey",
-    } });
-    defer server.stop();
+    const login = try Login.start(
+        .{ .user = "alice", .public_key = f.fake.keyBlob(), .methods = "publickey" },
+        f.client.signers(),
+    );
+    defer login.stop();
 
-    const endpoint = try testing.allocator.create(test_server.Endpoint);
-    defer testing.allocator.destroy(endpoint);
-    try endpoint.connect(server.port());
-    defer endpoint.close();
-
-    const transport = try testing.allocator.create(Transport);
-    defer testing.allocator.destroy(transport);
-    try transport.init(testing.allocator, testing.io, endpoint.channel(), .{
-        .peer = .{ .host = "fixture.test", .port = 22 },
-        .verifier = server.verifier(),
-    });
-    defer transport.deinit();
-
-    const authenticator = try testing.allocator.create(Authenticator);
-    const signers = [_]Signer{f.client.signer().?};
-    defer testing.allocator.destroy(authenticator);
-    authenticator.init(transport, .{
-        .user = "alice",
-        .signers = &signers,
-    });
-    defer authenticator.deinit();
-
-    try transport.handshake();
-    errdefer if (server.failure) |name| {
-        std.debug.print("\nthe fixture failed first: {s}\n", .{name});
-    };
-    try authenticator.authenticate();
-    try testing.expect(authenticator.authenticated());
+    try login.run();
+    try testing.expect(login.authenticator.authenticated());
 
     // One signature, and it covered the session identifier. RFC 4252
     // section 7 puts that first, and without it a signature from one
     // session would prove the same thing in every other one.
     try testing.expectEqual(@as(u64, 1), f.client.counters.sign_requests);
-    const signed = f.fake.signedData();
-    var r: wire.Reader = .init(signed);
+    var r: wire.Reader = .init(f.fake.signedData());
     const session_id = try r.string();
-    try testing.expectEqualSlices(u8, transport.sessionId().?, session_id);
+    try testing.expectEqualSlices(u8, login.transport.sessionId().?, session_id);
 }
 
-const Client = @import("Client.zig");
-const hostkey = @import("hostkey.zig");
-
-test "a signer reaches the authenticator through Client, and no key file is read" {
-    // **`Client` is the door a caller comes through, so a signer that only
-    // `Authenticator` took was a seam nobody could reach.** The agent held
-    // the key, `Authenticator.Options` had a place to put it, and
-    // `Client.Options` did not. A consumer driving `Client` then had to
-    // rebuild the dial, the key exchange and the login to use an agent,
-    // and a second copy of that sequence is a second copy of the host key
-    // check, which is the last thing that may have two.
-    //
-    // This opens a whole connection with a signer and no key at all.
-    var f = try Fixture.start(.{});
+test "a publickey login with an RSA key the agent holds asks for rsa-sha2-512" {
+    var f = try Fixture.start(.{ .ed25519_count = 0 });
     defer f.stop();
 
-    const chosen = try f.client.selectIdentity();
+    _ = try f.client.listIdentities();
+
+    const login = try Login.start(
+        .{ .user = "alice", .public_key = f.fake.rsaBlob(), .methods = "publickey" },
+        f.client.signers(),
+    );
+    defer login.stop();
+
+    try login.run();
+    try testing.expect(login.authenticator.authenticated());
+    try testing.expectEqual(@as(?u32, agent.Flags.rsa_sha2_512), f.fake.last_flags);
+}
+
+test "a server that lists only rsa-sha2-256 gets flag 2 for the agent's RSA key" {
+    var f = try Fixture.start(.{ .ed25519_count = 0 });
+    defer f.stop();
+
+    _ = try f.client.listIdentities();
+
+    var server: test_server = undefined;
+    try server.start(.{
+        .auth = .{ .user = "alice", .public_key = f.fake.rsaBlob(), .methods = "publickey" },
+        .server_sig_algs = "ssh-ed25519,rsa-sha2-256",
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+    defer server.stop();
+
+    var client: Client = undefined;
+    try client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "127.0.0.1", .port = server.port() },
+        .verifier = server.verifier(),
+        .user = "alice",
+        .signers = f.client.signers(),
+    });
+    defer client.close();
+
+    try testing.expectEqual(@as(?u32, agent.Flags.rsa_sha2_256), f.fake.last_flags);
+}
+
+test "signers reach the authenticator through Client, and no key file is read" {
+    // **`Client` is the door a caller comes through, so signers that only
+    // `Authenticator` took were a seam nobody could reach.** A consumer
+    // driving `Client` would have to rebuild the dial, the key exchange
+    // and the login to use an agent, and a second copy of that sequence is
+    // a second copy of the host key check, which is the last thing that
+    // may have two.
+    //
+    // This opens a whole connection with signers and no key at all.
+    var f = try Fixture.start(.{ .list_rsa_first = false });
+    defer f.stop();
+
+    _ = try f.client.listIdentities();
 
     var server: test_server = undefined;
     try server.start(.{
         .auth = .{
             .user = "alice",
-            .public_key = chosen.key_blob,
+            .public_key = f.fake.keyBlob(),
             .methods = "publickey",
         },
         .connection = .{ .service = .idle, .accept_request = "subsystem" },
@@ -504,7 +732,7 @@ test "a signer reaches the authenticator through Client, and no key file is read
         .peer = .{ .host = "127.0.0.1", .port = server.port() },
         .verifier = server.verifier(),
         .user = "alice",
-        .signer = f.client.signer(),
+        .signers = f.client.signers(),
     });
     defer client.close();
 
@@ -519,59 +747,152 @@ test "a signer reaches the authenticator through Client, and no key file is read
     try testing.expect(session_id.len != 0);
 }
 
-test "a signer and a key the caller named are refused rather than one picked" {
-    // The same rule `Authenticator.authenticate` keeps, said at the door.
-    // The two can name two different keys, and picking one quietly logs in
-    // as somebody the caller did not name.
+test "the second agent key logs in when the server takes only the second" {
     var f = try Fixture.start(.{});
     defer f.stop();
 
-    // **`signer()` answers null until an identity is chosen**, so the
-    // choice comes first or the option below is null and the refusal has
-    // nothing to refuse. See `AgentClient.signer`.
-    _ = try f.client.selectIdentity();
+    _ = try f.client.listIdentities();
 
-    var recorder: AcceptingVerifier = .{};
+    var server: test_server = undefined;
+    try server.start(.{
+        .auth = .{
+            .user = "alice",
+            .public_key = f.fake.keyBlob(),
+            .methods = "publickey",
+        },
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+    defer server.stop();
+
     var client: Client = undefined;
-    try testing.expectError(error.TwoPublicKeySigners, client.open(
-        testing.allocator,
-        testing.io,
-        .{
-            .peer = .{ .host = "127.0.0.1", .port = 1 },
-            .verifier = recorder.verifier(),
-            .user = "alice",
-            .signer = f.client.signer(),
-            .key_location = .{ .path = "/nonexistent/id_ed25519" },
-        },
-    ));
+    try client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "127.0.0.1", .port = server.port() },
+        .verifier = server.verifier(),
+        .user = "alice",
+        .signers = f.client.signers(),
+    });
+    defer client.close();
 
-    // A passphrase says the same thing: the caller meant to open a file
-    // that this connection never opens.
-    var second: Client = undefined;
-    try testing.expectError(error.TwoPublicKeySigners, second.open(
-        testing.allocator,
-        testing.io,
-        .{
-            .peer = .{ .host = "127.0.0.1", .port = 1 },
-            .verifier = recorder.verifier(),
-            .user = "alice",
-            .signer = f.client.signer(),
-            .key_passphrase = "hunter2",
-        },
-    ));
+    // The RSA key signed and was refused, and then the ed25519 key
+    // signed and was taken.
+    try testing.expectEqual(@as(u64, 2), client.authenticator.counters.public_key_keys_tried);
+    try testing.expectEqual(@as(u64, 2), f.client.counters.sign_requests);
+    try testing.expectEqualStrings("", client.keyPath());
 }
 
-/// A verifier that takes every key. The two tests above refuse before they
-/// dial, so nothing here is ever asked.
-const AcceptingVerifier = struct {
-    fn verifier(a: *AcceptingVerifier) hostkey.Verifier {
-        return .{ .ctx = a, .decide = decide };
-    }
+test "agent keys come first and a key file the caller named comes after" {
+    var f = try Fixture.start(.{ .list_rsa_first = false });
+    defer f.stop();
 
-    fn decide(
-        _: ?*anyopaque,
-        _: hostkey.Peer,
-        _: hostkey.PublicKey,
-        _: []const u8,
-    ) hostkey.TrustError!void {}
-};
+    _ = try f.client.listIdentities();
+
+    var file_key: privatekey.PrivateKey = undefined;
+    try privatekey.parse(&file_key, testing.allocator, privatekey.test_plain_key, null);
+    defer file_key.deinit();
+
+    var key_path_storage: [128]u8 = undefined;
+    const key_path = try std.fmt.bufPrint(
+        &key_path_storage,
+        ".zig-cache/tmp/{s}/id_ed25519",
+        .{&f.tmp.sub_path},
+    );
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "id_ed25519",
+        .data = privatekey.test_plain_key,
+    });
+
+    // The server takes the file key and not the agent key, so the login
+    // can only come from the file, and only after the agent key lost.
+    var server: test_server = undefined;
+    try server.start(.{
+        .auth = .{
+            .user = "alice",
+            .public_key = file_key.publicBlob(),
+            .methods = "publickey",
+        },
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+    defer server.stop();
+
+    var client: Client = undefined;
+    try client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "127.0.0.1", .port = server.port() },
+        .verifier = server.verifier(),
+        .user = "alice",
+        .signers = f.client.signers(),
+        .key_location = .{ .path = key_path },
+    });
+    defer client.close();
+
+    try testing.expectEqual(@as(u64, 2), client.authenticator.counters.public_key_keys_tried);
+    try testing.expectEqual(@as(u64, 1), f.client.counters.sign_requests);
+    try testing.expectEqualStrings(key_path, client.keyPath());
+}
+
+test "an answer that stops after one key fails and leaves no signers" {
+    var f = try Fixture.start(.{ .list_rsa_first = false, .claim_extra_key = true });
+    defer f.stop();
+
+    try testing.expectError(error.Truncated, f.client.listIdentities());
+    try testing.expectEqual(@as(usize, 0), f.client.signers().len);
+}
+
+test "a key blob over the keep limit is skipped and counted and later keys stay" {
+    var f = try Fixture.start(.{ .list_oversize = true });
+    defer f.stop();
+
+    try testing.expectEqual(@as(usize, 2), try f.client.listIdentities());
+    try testing.expectEqual(@as(u64, 3), f.client.counters.identities_seen);
+    try testing.expectEqual(@as(u64, 1), f.client.counters.identities_skipped);
+    try testing.expectEqualSlices(u8, f.fake.rsaBlob(), f.client.signers()[0].public_blob);
+}
+
+test "a full agent list and a named key file still fit and the file is tried" {
+    var f = try Fixture.start(.{ .list_rsa_first = false, .ed25519_count = 20 });
+    defer f.stop();
+
+    try testing.expectEqual(@as(usize, AgentClient.max_identities_held), try f.client.listIdentities());
+
+    var file_key: privatekey.PrivateKey = undefined;
+    try privatekey.parse(&file_key, testing.allocator, privatekey.test_plain_key, null);
+    defer file_key.deinit();
+
+    var key_path_storage: [128]u8 = undefined;
+    const key_path = try std.fmt.bufPrint(
+        &key_path_storage,
+        ".zig-cache/tmp/{s}/id_ed25519",
+        .{&f.tmp.sub_path},
+    );
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "id_ed25519",
+        .data = privatekey.test_plain_key,
+    });
+
+    var server: test_server = undefined;
+    try server.start(.{
+        .auth = .{
+            .user = "alice",
+            .public_key = file_key.publicBlob(),
+            .methods = "publickey",
+            .max_requests = 2 * Authenticator.max_signers + 2,
+        },
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+    defer server.stop();
+
+    var client: Client = undefined;
+    try client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "127.0.0.1", .port = server.port() },
+        .verifier = server.verifier(),
+        .user = "alice",
+        .signers = f.client.signers(),
+        .key_location = .{ .path = key_path },
+    });
+    defer client.close();
+
+    try testing.expectEqual(
+        @as(u64, AgentClient.max_identities_held + 1),
+        client.authenticator.counters.public_key_keys_tried,
+    );
+    try testing.expectEqualStrings(key_path, client.keyPath());
+}

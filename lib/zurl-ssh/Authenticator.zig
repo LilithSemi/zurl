@@ -123,7 +123,7 @@ pub const Options = struct {
     /// in this order and before `key`. At most `max_signers` with `key`.
     ///
     /// **This is how a login through an agent works.**
-    /// `zurl_ssh.AgentClient.signer` gives one, and the private key stays
+    /// `zurl_ssh.AgentClient.signers` gives them, and the private keys stay
     /// in the agent: this process asks for a signature and never reads a
     /// key file. See `zurl_ssh.signer`, which is the seam both sides meet
     /// at.
@@ -450,8 +450,9 @@ pub fn chooseAlgorithm(key_type: hostkey.KeyType, server_sig_algs: ?wire.NameLis
 
 /// Runs a `publickey` attempt, RFC 4252 section 7, for each key in turn.
 ///
-/// Each key is tried one time. A refused key moves on to the next one,
-/// and the method is spent when the list ends.
+/// Each key is tried one time. A refused key, and a signer that refuses or
+/// cannot be reached, move on to the next one. The method is spent when
+/// the list ends.
 ///
 /// Returns true when the server accepted a signature.
 fn attemptPublicKey(a: *Authenticator) Error!bool {
@@ -469,7 +470,13 @@ fn attemptPublicKey(a: *Authenticator) Error!bool {
             continue;
         };
         a.counters.public_key_keys_tried += 1;
-        if (try a.attemptOneKey(signer, algorithm)) return true;
+        const accepted = a.attemptOneKey(signer, algorithm) catch |err| switch (err) {
+            // The signer would not sign, or could not be reached. Another
+            // key may still work, as it does for OpenSSH.
+            error.SignerRefused, error.SignerUnavailable => continue,
+            else => return err,
+        };
+        if (accepted) return true;
         // A partial success ends the method. The server wants another
         // method next, and more keys would not give it.
         if (a.partial_success) return false;

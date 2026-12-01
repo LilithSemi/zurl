@@ -1,9 +1,9 @@
 //! One connection to an SSH agent, over a unix domain socket.
 //!
 //! **This is what lets a program authenticate without ever reading a key
-//! file.** The agent holds the private key. This process asks it what keys
-//! it has, picks one it can use, and asks for a signature over the bytes
-//! RFC 4252 section 7 covers. No secret crosses the socket in either
+//! file.** The agent holds the private keys. This process asks it what keys
+//! it has, keeps the ones it can use, and asks for a signature over the
+//! bytes RFC 4252 section 7 covers. No secret crosses the socket in either
 //! direction, and nothing here can wipe a key because nothing here holds
 //! one.
 //!
@@ -14,10 +14,10 @@
 //! an agent key and for a key on disk.
 //!
 //! **An `AgentClient` must not move once `connect` has run**, the rule
-//! `zurl_ssh.Authenticator` and `zurl_ssh.Transport` each keep. The
-//! `Signer` this hands out points into this value, and so does every
-//! identity `selectIdentity` chose, so a copy taken after the dial reads
-//! the wrong memory.
+//! `zurl_ssh.Authenticator` and `zurl_ssh.Transport` each keep. Every
+//! `Signer` this hands out points into this value, and so does every key
+//! `listIdentities` kept, so a copy taken after the dial reads the wrong
+//! memory.
 //!
 //! **Allocate it, and do not put it on the stack.** It carries
 //! `max_answer_bytes` and `max_request_bytes` inline, which is tens of
@@ -31,11 +31,10 @@
 //!     var client: zurl_ssh.AgentClient = undefined;
 //!     try client.connect(io, socket_path, .{});
 //!     defer client.close();
-//!     _ = try client.selectIdentity();
-//!     const signers = [_]zurl_ssh.signer.Signer{client.signer().?};
+//!     _ = try client.listIdentities();
 //!     authenticator.init(transport, .{
 //!         .user = "git",
-//!         .signers = &signers,
+//!         .signers = client.signers(),
 //!     });
 //!
 //! **The caller passes the socket path, and this file reads no environment
@@ -46,28 +45,30 @@
 //! read the environment itself would reach past a development shell that
 //! curated it.
 //!
-//! **RSA is not a limit here.** The agent signs, so a login through an
-//! agent needs no RSA signer from `std.crypto`, and an RSA key in the
-//! agent would work if `zurl_ssh.agent.Identity.usable` were widened to
-//! name it. RSA remains a limit on **host key verification**, which is the
-//! different and still unsolved problem in `zurl_ssh.hostkey`.
-//!
-//! **An `AgentClient` must not move once `connect` has run**, and it is
-//! tens of kilobytes, so it belongs on the heap or in a static. The
-//! reader and the writer hold pointers into it, and so does every slice
-//! `identity` and `signer` give back. `zurl_ssh.Authenticator` keeps the
-//! same two rules.
+//! **An RSA key signs with `rsa-sha2-512` or `rsa-sha2-256`.** The agent
+//! signs, so this build needs no RSA signer for an agent key. It sends the
+//! flag that agrees with the algorithm, and it never asks for `ssh-rsa`
+//! with SHA-1.
 
 const AgentClient = @This();
 
 const std = @import("std");
 const zurl_net = @import("zurl-net");
 
+const Authenticator = @import("Authenticator.zig");
 const agent = @import("agent.zig");
 const hostkey = @import("hostkey.zig");
 const signer_seam = @import("signer.zig");
+const wire = @import("wire.zig");
 
 const Signer = signer_seam.Signer;
+
+/// How many keys this client keeps from one answer.
+///
+/// Usable keys after these are counted in `Counters.identities_over_limit`.
+/// One slot of `zurl_ssh.Authenticator.max_signers` stays free for a key
+/// file, so every kept key and a named file key can be offered.
+pub const max_identities_held = Authenticator.max_signers - 1;
 
 /// How many bytes of one answer this client will hold.
 ///
@@ -76,23 +77,22 @@ const Signer = signer_seam.Signer;
 /// what an answer may claim; this is what this client keeps a buffer for,
 /// and an answer over it is `error.AgentAnswerTooLong` rather than a read
 /// that goes somewhere it should not. It holds several hundred
-/// `ssh-ed25519` identities, and far more than any agent a person runs.
-pub const max_answer_bytes = 32 * 1024;
+/// `ssh-ed25519` identities, and any signature this build accepts.
+pub const max_answer_bytes = @max(32 * 1024, 1 + 4 + agent.max_signature_bytes);
 
 /// How many bytes of data one signature request may carry.
 ///
 /// The data is the blob of RFC 4252 section 7, which
 /// `zurl_ssh.Authenticator` builds inside its own
-/// `max_request_bytes` of 2048, so no caller in this package can reach
-/// this.
+/// `max_request_bytes`, so no caller in this package can reach this.
 pub const max_sign_data_bytes = 4096;
 
-/// How many bytes of key blob this client keeps for the identity it chose.
+/// How many bytes of key blob this client keeps for each key.
 ///
-/// An `ssh-ed25519` blob is 51 bytes. A blob larger than this belongs to
-/// a key this build cannot use anyway, and the filter walks past it inside
-/// the answer buffer, so it never needs room here.
-pub const max_key_blob_bytes = 1024;
+/// This is the size of an `ssh-rsa` blob at `rsa.max_modulus_bytes`. A
+/// longer blob names a key this build cannot use, so the filter walks past
+/// it inside the answer buffer.
+pub const max_key_blob_bytes = hostkey.max_blob_bytes;
 
 /// How many bytes one request may be, the length field counted.
 const max_request_bytes = 4 + 1 + 4 + max_key_blob_bytes + 4 + max_sign_data_bytes + 4;
@@ -133,8 +133,11 @@ pub const Counters = struct {
     ///
     /// **A key of another type is not a fault**, and this counter is what
     /// keeps that from being silent. A login that failed with an agent
-    /// full of RSA keys reads here.
+    /// full of ECDSA keys reads here.
     identities_skipped: u64 = 0,
+    /// How many usable keys came after the first `max_identities_held`
+    /// and were dropped.
+    identities_over_limit: u64 = 0,
     /// How many signatures were asked for.
     sign_requests: u64 = 0,
     /// How many of those the agent refused.
@@ -150,9 +153,6 @@ pub const Error =
     error{
         /// A request was made before `connect`, or after `close`.
         AgentNotConnected,
-        /// A signature was asked for before `selectIdentity` picked a
-        /// key.
-        AgentIdentityNotSelected,
         /// The agent's answer is longer than `max_answer_bytes`. **No
         /// byte of it is read**: the length field says so before the
         /// body arrives.
@@ -160,10 +160,22 @@ pub const Error =
         /// The agent wrote a length of zero, so the answer names no
         /// message at all.
         EmptyAgentAnswer,
-        /// The key blob of the identity the filter chose is longer than
-        /// `max_key_blob_bytes`.
-        KeyBlobTooLongToKeep,
+        /// The agent signed with another algorithm than the one asked
+        /// for.
+        AgentWrongAlgorithm,
     };
+
+/// One key the agent holds, kept for the signer that names it.
+const Held = struct {
+    client: *AgentClient,
+    key_type: hostkey.KeyType,
+    blob_storage: [max_key_blob_bytes]u8,
+    blob_len: usize,
+
+    fn blob(h: *const Held) []const u8 {
+        return h.blob_storage[0..h.blob_len];
+    }
+};
 
 io: std.Io,
 stream: std.Io.net.Stream,
@@ -178,19 +190,16 @@ write_storage: [stream_buffer_bytes]u8,
 request_storage: [max_request_bytes]u8,
 answer_storage: [max_answer_bytes]u8,
 
-/// The blob of the identity `selectIdentity` chose. Empty until it runs.
-key_blob_storage: [max_key_blob_bytes]u8,
-key_blob_len: usize,
-/// How many bytes of `key_blob_storage` the algorithm name takes, and
-/// where inside the blob it starts. RFC 4253 section 6.6 puts it first, as
-/// a string, so the name is the four length bytes in and this long.
-algorithm_len: usize,
+/// The keys `listIdentities` kept, in the order the agent listed them.
+held: [max_identities_held]Held,
+signer_storage: [max_identities_held]Signer,
+held_len: usize,
 
 /// The last fault an exchange hit, by its own name, or null.
 ///
 /// **This is where the detail goes that `zurl_ssh.signer.Error` has no
-/// room for.** That set has three names, because an authenticator has
-/// three things to do about a signature that did not happen. A caller that
+/// room for.** That set has four names, because an authenticator has
+/// few things to do about a signature that did not happen. A caller that
 /// reports a fault to a person reads this instead, the way a caller reads
 /// `zurl_net.tcp.DialOptions.no_delay_error`.
 ///
@@ -221,8 +230,7 @@ pub fn connect(
     c.stall = options.stall;
     c.reader = .init(c.stream, io, &c.read_storage);
     c.writer = .init(c.stream, io, &c.write_storage);
-    c.key_blob_len = 0;
-    c.algorithm_len = 0;
+    c.held_len = 0;
     c.fault = null;
     c.counters = .{};
 }
@@ -240,62 +248,38 @@ pub fn close(c: *AgentClient) void {
     c.connected = false;
 }
 
-/// The public key blob of the identity `selectIdentity` chose, or null
-/// before it runs.
+/// One signer for each key `listIdentities` kept, in the order the agent
+/// listed them. Empty before it runs.
 ///
-/// The slice points into this value, so it lives for as long as this value
-/// does and until the next `selectIdentity`.
-///
-/// **The comment is not kept and this does not give one back.** It points
-/// into the answer buffer, which the next exchange writes over, so
-/// `selectIdentity` hands it to a caller that wants it and nothing holds
-/// it after that.
-pub fn publicBlob(c: *const AgentClient) ?[]const u8 {
-    if (c.key_blob_len == 0) return null;
-    return c.keyBlob();
+/// A caller puts the slice in `Authenticator.Options.signers`. The slice
+/// and every signer in it point into this value, and the next
+/// `listIdentities` writes over them.
+pub fn signers(c: *AgentClient) []const Signer {
+    return c.signer_storage[0..c.held_len];
 }
 
-/// This client as the signer `zurl_ssh.Authenticator` takes, or null
-/// before `selectIdentity` has chosen a key.
-///
-/// **Null is the answer and not an assert**, because a caller that offers
-/// a signer with no key behind it would get a refusal from the server and
-/// no idea why. A caller puts the signer in `Authenticator.Options.signers`,
-/// and a client with no usable key has none to put there.
-///
-/// The client must outlive the signer, and `selectIdentity` must not run
-/// again while one is in use: the two slices point into this value.
-pub fn signer(c: *AgentClient) ?Signer {
-    if (c.key_blob_len == 0) return null;
-    return .{
-        .ctx = c,
-        .key_type = .ed25519,
-        .public_blob = c.keyBlob(),
-        .sign = signForSigner,
-    };
-}
-
-/// Asks the agent for its keys and keeps the first one this build can sign
-/// with.
+/// Asks the agent for its keys and keeps up to `max_identities_held`
+/// that this build can sign with.
 ///
 /// **A key of another type is walked past and never refused.** An agent
-/// commonly holds an RSA key beside an `ssh-ed25519` one, and a client
+/// commonly holds an ECDSA key beside an `ssh-ed25519` one, and a client
 /// that stopped at the first name it did not know would fail for a user
 /// whose agent is set up correctly. `Counters.identities_skipped` counts
 /// what was walked past, so the recovery is not silent.
 ///
-/// An agent holding no key this build can use is
-/// `error.NoUsableIdentity`, which is its own name and never an empty
-/// success.
-pub fn selectIdentity(c: *AgentClient) Error!agent.Identity {
-    return c.selectIdentityFallible() catch |err| {
+/// Returns how many keys were kept. An agent holding no key this build
+/// can use is `error.NoUsableIdentity`, which is its own name and never an
+/// empty success.
+pub fn listIdentities(c: *AgentClient) Error!usize {
+    return c.listIdentitiesFallible() catch |err| {
         c.fault = err;
         return err;
     };
 }
 
-fn selectIdentityFallible(c: *AgentClient) Error!agent.Identity {
+fn listIdentitiesFallible(c: *AgentClient) Error!usize {
     if (!c.connected) return error.AgentNotConnected;
+    c.held_len = 0;
 
     const request = try agent.writeRequestIdentities(&c.request_storage);
     c.counters.identity_requests += 1;
@@ -303,34 +287,43 @@ fn selectIdentityFallible(c: *AgentClient) Error!agent.Identity {
 
     const answer = try c.receive();
     var it = try agent.parseIdentitiesAnswer(answer);
+    // `held_len` is set after the walk, so a fault in the middle leaves
+    // no partial list in `signers`.
+    var kept: usize = 0;
     while (try it.next()) |candidate| {
         c.counters.identities_seen += 1;
-        if (!candidate.usable()) {
+        const key_type = candidate.keyType();
+        if (key_type == null or candidate.key_blob.len > max_key_blob_bytes) {
             c.counters.identities_skipped += 1;
+            continue;
+        }
+        if (kept == max_identities_held) {
+            c.counters.identities_over_limit += 1;
             continue;
         }
         // The blob is copied out of the answer buffer, because the next
         // exchange writes over that buffer and the signer hands this
         // slice to a `publickey` request long after.
-        if (candidate.key_blob.len > max_key_blob_bytes) return error.KeyBlobTooLongToKeep;
-        @memcpy(c.key_blob_storage[0..candidate.key_blob.len], candidate.key_blob);
-        c.key_blob_len = candidate.key_blob.len;
-        // `usable` already read the name, so this cannot fail. It is read
-        // again rather than asserted, because the answer came from the
-        // agent and no byte of it is this build's own business to be sure
-        // about.
-        const name = (agent.Identity{
-            .key_blob = c.keyBlob(),
-            .comment = "",
-        }).algorithm() orelse return error.UnexpectedAgentMessage;
-        c.algorithm_len = name.len;
-        return .{ .key_blob = c.keyBlob(), .comment = candidate.comment };
+        const held = &c.held[kept];
+        held.client = c;
+        held.key_type = key_type.?;
+        @memcpy(held.blob_storage[0..candidate.key_blob.len], candidate.key_blob);
+        held.blob_len = candidate.key_blob.len;
+        c.signer_storage[kept] = .{
+            .ctx = held,
+            .key_type = held.key_type,
+            .public_blob = held.blob(),
+            .sign = signForSigner,
+        };
+        kept += 1;
     }
-    return error.NoUsableIdentity;
+    if (kept == 0) return error.NoUsableIdentity;
+    c.held_len = kept;
+    return kept;
 }
 
-/// Asks the agent to sign `message` with the identity `selectIdentity`
-/// chose, and writes the signature blob into `out`.
+/// Asks the agent to sign `message` with `held` and writes the signature
+/// blob into `out`.
 ///
 /// The blob is the wire form of RFC 4253 section 6.6, which is what
 /// `zurl_ssh.userauth.finishPublicKeyRequest` puts on the wire. The answer
@@ -339,28 +332,38 @@ fn selectIdentityFallible(c: *AgentClient) Error!agent.Identity {
 /// **`message` is every byte RFC 4252 section 7 covers**, the session
 /// identifier at the front included.
 ///
-/// The flags are `zurl_ssh.agent.Flags.none`, which is what an
-/// `ssh-ed25519` key takes. Both flags
-/// draft-miller-ssh-agent-04 section 4.5.1 defines are for `ssh-rsa` keys,
-/// and this build offers no RSA key to sign with.
-pub fn sign(c: *AgentClient, message: []const u8, out: []u8) Error![]u8 {
-    return c.signFallible(message, out) catch |err| {
+/// An `ssh-ed25519` key takes `zurl_ssh.agent.Flags.none`. An RSA key
+/// takes the flag of draft-miller-ssh-agent-04 section 4.5.1 that agrees
+/// with `algorithm`, and the blob that comes back must name `algorithm`.
+fn sign(
+    c: *AgentClient,
+    held: *const Held,
+    algorithm: hostkey.Algorithm,
+    message: []const u8,
+    out: []u8,
+) Error![]u8 {
+    return c.signFallible(held, algorithm, message, out) catch |err| {
         c.fault = err;
         return err;
     };
 }
 
-fn signFallible(c: *AgentClient, message: []const u8, out: []u8) Error![]u8 {
+fn signFallible(
+    c: *AgentClient,
+    held: *const Held,
+    algorithm: hostkey.Algorithm,
+    message: []const u8,
+    out: []u8,
+) Error![]u8 {
     if (!c.connected) return error.AgentNotConnected;
-    if (c.key_blob_len == 0) return error.AgentIdentityNotSelected;
     if (message.len > max_sign_data_bytes) return error.SignDataTooLong;
 
-    const request = try agent.writeSignRequest(
-        &c.request_storage,
-        c.keyBlob(),
-        message,
-        agent.Flags.none,
-    );
+    const flags: u32 = switch (algorithm) {
+        .ssh_ed25519 => agent.Flags.none,
+        .rsa_sha2_512 => agent.Flags.rsa_sha2_512,
+        .rsa_sha2_256 => agent.Flags.rsa_sha2_256,
+    };
+    const request = try agent.writeSignRequest(&c.request_storage, held.blob(), message, flags);
     c.counters.sign_requests += 1;
     try c.send(request);
 
@@ -369,20 +372,14 @@ fn signFallible(c: *AgentClient, message: []const u8, out: []u8) Error![]u8 {
         if (err == error.AgentRefused) c.counters.sign_refusals += 1;
         return err;
     };
+    // The server checks the signature against the name in the request, so
+    // a blob that names another algorithm fails there with no reason.
+    var r: wire.Reader = .init(signature);
+    const named = r.string() catch return error.AgentWrongAlgorithm;
+    if (!std.mem.eql(u8, named, hostkey.name(algorithm))) return error.AgentWrongAlgorithm;
     if (signature.len > out.len) return error.NoSpaceLeft;
     @memcpy(out[0..signature.len], signature);
     return out[0..signature.len];
-}
-
-/// The blob of the identity that was chosen.
-fn keyBlob(c: *const AgentClient) []const u8 {
-    return c.key_blob_storage[0..c.key_blob_len];
-}
-
-/// The algorithm name inside that blob. RFC 4253 section 6.6 puts it
-/// first, as a string, so it starts four bytes in.
-fn algorithmName(c: *const AgentClient) []const u8 {
-    return c.key_blob_storage[4..][0..c.algorithm_len];
 }
 
 /// Writes one whole message and pushes it out of this process.
@@ -417,7 +414,7 @@ fn receive(c: *AgentClient) Error![]const u8 {
 /// `sign` behind the function pointer a `Signer` carries.
 ///
 /// **The detail is kept and not thrown away.** `zurl_ssh.signer.Error` has
-/// three names because an authenticator has three things to do, and the
+/// four names because an authenticator has few things to do, and the
 /// name of what actually happened goes in `fault` on the way past.
 fn signForSigner(
     ctx: ?*anyopaque,
@@ -425,16 +422,23 @@ fn signForSigner(
     message: []const u8,
     out: []u8,
 ) signer_seam.Error![]u8 {
-    const c: *AgentClient = @ptrCast(@alignCast(ctx.?));
-    // This client offers ed25519 keys only, which sign one way.
-    if (algorithm != .ssh_ed25519) return error.SignerRefused;
-    return c.sign(message, out) catch |err| switch (err) {
+    const held: *const Held = @ptrCast(@alignCast(ctx.?));
+    const c = held.client;
+    // An algorithm of another key type is a request this key cannot
+    // answer. The agent refused nothing, so nothing is sent.
+    if (hostkey.keyTypeOf(algorithm) != held.key_type) {
+        c.fault = error.AgentWrongAlgorithm;
+        return error.SignatureFailed;
+    }
+    return c.sign(held, algorithm, message, out) catch |err| switch (err) {
         // The agent has the key and said no. Section 4.5 gives this for
         // a key it does not hold, for flags it does not support, and for
         // a user who would not confirm.
         error.AgentRefused => error.SignerRefused,
         // The caller's buffer is too small for the blob that came back.
         error.NoSpaceLeft => error.NoSpaceLeft,
+        // The agent signed, and the signature names another algorithm.
+        error.AgentWrongAlgorithm => error.SignatureFailed,
         // Everything else is the agent not answering in a way this build
         // can use: a socket that closed, a read that stalled, an answer
         // that did not parse.
