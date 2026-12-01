@@ -271,13 +271,10 @@ pub const kexinit_bytes = blk: {
 };
 
 /// What this build refuses, and why.
-pub const Refusal = struct {
-    algorithm: []const u8,
-    reason: []const u8,
-};
+pub const Refusal = hostkey.Refusal;
 
 /// The first name in `list` that this build refuses by name, with its
-/// reason.
+/// reason. The strings are static, so they outlive the list.
 ///
 /// **This turns a blank negotiation failure into an answer.** A server
 /// that offers `ssh-rsa` alone would otherwise give a user nothing but
@@ -285,9 +282,7 @@ pub const Refusal = struct {
 pub fn hostKeyRefusal(list: wire.NameList) ?Refusal {
     var it = list.iterator();
     while (it.next()) |candidate| {
-        if (hostkey.refusalFor(candidate)) |reason| {
-            return .{ .algorithm = candidate, .reason = reason };
-        }
+        if (hostkey.refusalRow(candidate)) |row| return row;
     }
     return null;
 }

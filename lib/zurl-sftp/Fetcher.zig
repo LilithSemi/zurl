@@ -816,7 +816,14 @@ fn reportClient(
 
     return switch (client.phase) {
         .dial => reportDial(client, url.host, d),
-        .handshake => fail(d, error.SslConnectError, &.{
+        .handshake => if (client.host_key_refusal) |refusal| fail(d, error.SslConnectError, &.{
+            "the ssh key exchange with ",
+            url.host,
+            " did not finish: the server offers ",
+            refusal.algorithm,
+            " and zurl refuses it, because ",
+            refusal.reason,
+        }) else fail(d, error.SslConnectError, &.{
             "the ssh key exchange with ",
             url.host,
             " did not finish: ",

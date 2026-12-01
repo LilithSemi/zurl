@@ -115,7 +115,21 @@ fn rsaHash(a: Algorithm) rsa.Hash {
 /// Null for a name this build has never heard of, which needs no
 /// explanation past "not offered".
 pub fn refusalFor(text: []const u8) ?[]const u8 {
-    const table = [_]struct { algorithm: []const u8, reason: []const u8 }{
+    const row = refusalRow(text) orelse return null;
+    return row.reason;
+}
+
+/// An algorithm this build refuses, and why.
+pub const Refusal = struct {
+    algorithm: []const u8,
+    reason: []const u8,
+};
+
+/// The row of the refusal table for `text`, or null. Both strings are
+/// static, so a caller can keep them after the buffer that held `text`
+/// is gone.
+pub fn refusalRow(text: []const u8) ?Refusal {
+    const table = [_]Refusal{
         .{
             .algorithm = "ssh-rsa",
             .reason = "an RSA signature with SHA-1 is broken, and OpenSSH 8.8 turned it off, so the server needs rsa-sha2-512 or rsa-sha2-256",
@@ -142,7 +156,7 @@ pub fn refusalFor(text: []const u8) ?[]const u8 {
         },
     };
     for (table) |row| {
-        if (std.mem.eql(u8, text, row.algorithm)) return row.reason;
+        if (std.mem.eql(u8, text, row.algorithm)) return row;
     }
     return null;
 }

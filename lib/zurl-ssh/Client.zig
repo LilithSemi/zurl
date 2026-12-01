@@ -30,6 +30,7 @@ const Client = @This();
 const std = @import("std");
 const zurl_net = @import("zurl-net");
 
+const algorithms = @import("algorithms.zig");
 const hostkey = @import("hostkey.zig");
 const keyfile = @import("keyfile.zig");
 const messages = @import("messages.zig");
@@ -218,6 +219,11 @@ phase: Phase,
 /// again would either guess or repeat the table.
 dial_fault: ?zurl_net.errors.Mapping,
 
+/// Why the server's host key algorithms were all refused, or null. It is set
+/// when `open` fails with `NoCommonHostKeyAlgorithm` and the server
+/// offered an algorithm this build refuses by name. Both strings are static.
+host_key_refusal: ?algorithms.Refusal,
+
 /// How far along `open` got, so that `deinit` takes down exactly what came
 /// up.
 started: struct {
@@ -242,6 +248,7 @@ pub fn open(c: *Client, gpa: std.mem.Allocator, io: Io, options: Options) Error!
     c.started = .{};
     c.phase = .dial;
     c.dial_fault = null;
+    c.host_key_refusal = null;
 
     // **The dial goes to `options.dial`, and the host key check below
     // goes to `options.peer`.** A caller that named neither flag passes
@@ -300,7 +307,10 @@ pub fn open(c: *Client, gpa: std.mem.Allocator, io: Io, options: Options) Error!
         ),
     });
     c.started.transport = true;
-    try c.transport.handshake();
+    c.transport.handshake() catch |err| {
+        c.host_key_refusal = c.transport.host_key_refusal;
+        return err;
+    };
 
     c.phase = .authenticate;
     // **The key is loaded after the handshake and not before it.** A
@@ -713,4 +723,27 @@ test "a default key that will not parse is still a fault when the caller require
         },
     ));
     client.close();
+}
+
+test "a server that offers only the SHA-1 RSA signature leaves its reason on the client" {
+    var server: test_server = undefined;
+    try server.start(.{ .host_key_names = "ssh-rsa" });
+    defer server.stop();
+
+    var recorder: RecordingVerifier = .{};
+    var client: Client = undefined;
+    try testing.expectError(error.NoCommonHostKeyAlgorithm, client.open(
+        testing.allocator,
+        testing.io,
+        .{
+            .peer = .{ .host = "127.0.0.1", .port = server.port() },
+            .verifier = recorder.verifier(),
+            .user = "alice",
+        },
+    ));
+
+    const refusal = client.host_key_refusal orelse return error.TestExpectedRefusal;
+    try testing.expectEqualStrings("ssh-rsa", refusal.algorithm);
+    try testing.expectEqualStrings(hostkey.refusalFor("ssh-rsa").?, refusal.reason);
+    try testing.expectEqual(Phase.handshake, client.phase);
 }

@@ -367,6 +367,9 @@ strict_kex: bool,
 /// The host key types the verifier knows for the peer. Read once, before
 /// the first `SSH_MSG_KEXINIT`, and kept for rekeys.
 prefer_host_keys: hostkey.KeyTypes,
+/// Why the host key negotiation found nothing, or null. A caller reads it
+/// after `NoCommonHostKeyAlgorithm`.
+host_key_refusal: ?algorithms.Refusal,
 
 /// How many bytes have crossed the wire since the last key exchange, both
 /// directions counted.
@@ -449,6 +452,7 @@ pub fn init(
     t.has_session_id = false;
     t.choice = null;
     t.prefer_host_keys = .empty;
+    t.host_key_refusal = null;
     t.strict_kex = false;
     t.bytes_since_kex = 0;
     t.kex_finished_at = Io.Timestamp.now(io, .awake);
@@ -740,7 +744,12 @@ fn runKex(t: *Transport, received: ?[]const u8) KexError!void {
 
     const server_kexinit = t.server_kexinit_storage[0..t.server_kexinit_len];
     const parsed = try algorithms.parseKexinit(server_kexinit);
-    var choice = try algorithms.negotiate(parsed, t.prefer_host_keys);
+    var choice = algorithms.negotiate(parsed, t.prefer_host_keys) catch |err| {
+        if (err == error.NoCommonHostKeyAlgorithm) {
+            t.host_key_refusal = algorithms.hostKeyRefusal(parsed.host_key);
+        }
+        return err;
+    };
 
     // **Strict key exchange is agreed once and it stays agreed.**
     // OpenSSH's rule reads the marker in the first `SSH_MSG_KEXINIT`
