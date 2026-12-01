@@ -126,6 +126,17 @@ pub const Script = struct {
     /// Send an `SSH_MSG_IGNORE` in the middle of the key exchange, which
     /// strict key exchange forbids.
     chatter_in_kex: bool = false,
+    /// Send an `SSH_MSG_EXT_INFO` in the middle of the first key exchange,
+    /// while the traffic is still in the clear.
+    ext_info_in_kex: bool = false,
+    /// Send `SSH_MSG_EXT_INFO` after the first `SSH_MSG_NEWKEYS`, but only
+    /// when the first client `SSH_MSG_KEXINIT` holds `ext-info-c`.
+    ext_info: bool = true,
+    /// The `server-sig-algs` value of that message.
+    server_sig_algs: []const u8 = "ssh-ed25519,rsa-sha2-256,rsa-sha2-512",
+    /// Send this payload in place of the `SSH_MSG_EXT_INFO` the fixture
+    /// builds. A test that needs a malformed one uses it.
+    ext_info_payload: []const u8 = "",
     /// Set `first_kex_packet_follows` in the server `SSH_MSG_KEXINIT` and
     /// send this payload straight after it, which is RFC 4253 section
     /// 7.1's guess. Empty sends none and clears the flag.
@@ -883,6 +894,7 @@ fn runKexServer(s: *Server, received: ?[]const u8) !void {
     }
 
     if (s.script.chatter_in_kex) try s.sendPacket("\x02\x00\x00\x00\x03bad");
+    if (s.script.ext_info_in_kex) try s.sendPacket("\x07\x00\x00\x00\x00");
 
     const init_payload = try s.recvPacket();
     var init_reader: wire.Reader = .init(init_payload);
@@ -950,6 +962,10 @@ fn runKexServer(s: *Server, received: ?[]const u8) !void {
         .encryption_key_server_to_client,
     );
     if (s.strict_kex) s.send_sequence = 0;
+
+    if (s.script.ext_info and s.kex_count == 0 and parsed.kex.contains(algorithms.ext_info_client)) {
+        try s.sendExtInfo();
+    }
 
     const answer = try s.recvPacket();
     if (messages.idOf(answer) != messages.Id.newkeys) return error.FixtureNewkeysExpected;
@@ -2126,6 +2142,22 @@ fn writeServerKexinit(s: *Server) ![]u8 {
     try w.boolean(s.script.guessed_packet.len != 0);
     try w.uint32(0);
     return w.written();
+}
+
+/// Sends `SSH_MSG_EXT_INFO`, RFC 8308 section 2.3, with `server-sig-algs`
+/// and one extension this build ignores.
+fn sendExtInfo(s: *Server) !void {
+    if (s.script.ext_info_payload.len != 0) return s.sendPacket(s.script.ext_info_payload);
+
+    var storage: [2048]u8 = undefined;
+    var w: wire.Writer = .init(&storage);
+    try w.byte(@backingInt(messages.Id.ext_info));
+    try w.uint32(2);
+    try w.string("server-sig-algs");
+    try w.string(s.script.server_sig_algs);
+    try w.string("ping@openssh.com");
+    try w.string("0");
+    try s.sendPacket(w.written());
 }
 
 fn sendPacket(s: *Server, payload: []const u8) !void {

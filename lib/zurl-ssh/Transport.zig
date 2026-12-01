@@ -95,6 +95,10 @@ const X25519 = std.crypto.dh.X25519;
 /// is built, so the bound is on a buffer this value owns.
 pub const max_server_kexinit_bytes = 8192;
 
+/// The bound on the `server-sig-algs` value of `SSH_MSG_EXT_INFO`. The
+/// transport keeps the list, so the bound is on a buffer it owns.
+pub const max_server_sig_algs_bytes = 1024;
+
 /// The bound on a host key blob, which is the largest `ssh-rsa` blob this
 /// build reads.
 ///
@@ -252,6 +256,12 @@ pub const ReadError = zurl_net.bounded.ExactError ||
         /// The connection stayed under `Options.low_speed_limit` for
         /// `Options.low_speed_time_s`. See `rateDeadline`.
         TransferTooSlow,
+        /// An `SSH_MSG_EXT_INFO` ended before its last field. See
+        /// `readExtInfo`.
+        ExtInfoMalformed,
+        /// The `server-sig-algs` value is longer than
+        /// `max_server_sig_algs_bytes`.
+        ExtInfoTooLong,
     };
 
 /// Why `receive` stopped.
@@ -273,6 +283,8 @@ pub const Counters = struct {
     debug: u64 = 0,
     unimplemented: u64 = 0,
     ext_info: u64 = 0,
+    /// How many extensions in those messages this build ignored.
+    ext_info_ignored: u64 = 0,
     /// How many key exchanges have finished, the first one counted.
     key_exchanges: u64 = 0,
     /// How many times a goodbye could not be written. `disconnect` is the
@@ -371,6 +383,11 @@ rate_window_bytes: u64,
 /// True once the first key exchange has finished.
 established: bool,
 
+/// The `server-sig-algs` list of the last `SSH_MSG_EXT_INFO` that had one.
+server_sig_algs_storage: [max_server_sig_algs_bytes]u8,
+server_sig_algs_len: usize,
+has_server_sig_algs: bool,
+
 counters: Counters,
 disconnect_storage: [max_disconnect_description_bytes]u8,
 disconnect_len: usize,
@@ -438,6 +455,8 @@ pub fn init(
     t.rate_window_start = Io.Timestamp.now(io, .awake);
     t.rate_window_bytes = 0;
     t.established = false;
+    t.server_sig_algs_len = 0;
+    t.has_server_sig_algs = false;
     t.counters = .{};
     t.disconnect_len = 0;
     t.disconnect_reason = null;
@@ -505,6 +524,16 @@ pub fn serverVersion(t: *const Transport) []const u8 {
 pub fn sessionId(t: *const Transport) ?[]const u8 {
     if (!t.has_session_id) return null;
     return &t.session_id;
+}
+
+/// The signature algorithms the server said it accepts for a user key, or
+/// null when it sent none. RFC 8308 section 3.1.
+///
+/// The list points into storage this transport owns and stays good until
+/// the next `SSH_MSG_EXT_INFO`.
+pub fn serverSigAlgs(t: *const Transport) ?wire.NameList {
+    if (!t.has_server_sig_algs) return null;
+    return .{ .text = t.server_sig_algs_storage[0..t.server_sig_algs_len] };
 }
 
 /// The host key blob the server presented, or null before it has.
@@ -622,7 +651,7 @@ pub fn receive(t: *Transport) ReceiveError![]const u8 {
                 t.recordDisconnect(payload);
                 return error.PeerDisconnected;
             },
-            .ignore, .debug, .unimplemented, .ext_info => t.countHousekeeping(id),
+            .ignore, .debug, .unimplemented, .ext_info => try t.acceptHousekeeping(id, payload),
             .kexinit => try t.runKex(payload),
             // **A key exchange message outside a key exchange is a
             // protocol violation, and it must not reach a caller.** RFC
@@ -831,9 +860,17 @@ fn readServerKexinit(t: *Transport) KexError![]const u8 {
         if (!t.established) return error.KexinitExpected;
 
         switch (id) {
-            .ignore, .debug, .unimplemented, .ext_info => {
+            .ignore, .debug, .unimplemented => {
                 if (t.housekeepingIsViolation()) return error.StrictKexViolation;
-                t.countHousekeeping(id);
+                try t.acceptHousekeeping(id, payload);
+            },
+            // A server writes `SSH_MSG_EXT_INFO` right after its first
+            // `SSH_MSG_NEWKEYS`, so it can still be unread when this side
+            // starts a key exchange. It is legal once the traffic is
+            // under a key.
+            .ext_info => {
+                if (t.recv_cipher == null) return error.StrictKexViolation;
+                try t.acceptHousekeeping(id, payload);
             },
             else => try t.pushBacklog(payload),
         }
@@ -1172,6 +1209,46 @@ fn countHousekeeping(t: *Transport, id: messages.Id) void {
         .ext_info => t.counters.ext_info += 1,
         else => {},
     }
+}
+
+/// Reads an `SSH_MSG_EXT_INFO`, RFC 8308 section 2.3, and keeps its
+/// `server-sig-algs` value.
+///
+/// **A message that fails here changes nothing.** The list is copied after
+/// the whole message has read. A message with no `server-sig-algs` leaves
+/// the earlier list as it is. Every other extension is counted and
+/// ignored.
+fn readExtInfo(t: *Transport, payload: []const u8) ReadError!void {
+    var r: wire.Reader = .init(payload);
+    _ = r.byte() catch return error.ExtInfoMalformed;
+    const count = r.uint32() catch return error.ExtInfoMalformed;
+
+    var sig_algs: ?[]const u8 = null;
+    var ignored: u64 = 0;
+    var at: u32 = 0;
+    while (at < count) : (at += 1) {
+        const name = r.string() catch return error.ExtInfoMalformed;
+        const value = r.string() catch return error.ExtInfoMalformed;
+        if (!std.mem.eql(u8, name, "server-sig-algs")) {
+            ignored += 1;
+            continue;
+        }
+        if (value.len > max_server_sig_algs_bytes) return error.ExtInfoTooLong;
+        sig_algs = value;
+    }
+
+    t.counters.ext_info_ignored += ignored;
+    const list = sig_algs orelse return;
+    @memcpy(t.server_sig_algs_storage[0..list.len], list);
+    t.server_sig_algs_len = list.len;
+    t.has_server_sig_algs = true;
+}
+
+/// Counts one housekeeping message, and reads it first when it has a body
+/// this transport keeps.
+fn acceptHousekeeping(t: *Transport, id: messages.Id, payload: []const u8) ReadError!void {
+    if (id == .ext_info) try t.readExtInfo(payload);
+    t.countHousekeeping(id);
 }
 
 /// Keeps a payload a key exchange read for the next `receive`.

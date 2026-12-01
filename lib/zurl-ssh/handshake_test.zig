@@ -23,6 +23,7 @@ const hostkey = @import("hostkey.zig");
 const knownhosts = @import("knownhosts.zig");
 const messages = @import("messages.zig");
 const test_server = @import("test_server.zig");
+const wire = @import("wire.zig");
 
 const testing = std.testing;
 
@@ -686,4 +687,159 @@ test "a host that holds both key types and is unknown to known_hosts presents ed
     try testing.expectError(error.HostKeyUnknown, f.transport.handshake());
     const choice = f.transport.negotiated() orelse return error.TestExpectedChoice;
     try testing.expectEqual(hostkey.Algorithm.ssh_ed25519, choice.host_key);
+}
+
+/// An `SSH_MSG_EXT_INFO` that carries `server-sig-algs` and nothing else.
+fn extInfoWith(comptime value: []const u8) []const u8 {
+    const len = std.mem.toBytes(std.mem.nativeToBig(u32, value.len));
+    return "\x07\x00\x00\x00\x01\x00\x00\x00\x0fserver-sig-algs" ++ len ++ value;
+}
+
+fn extInfoFilled(comptime n: usize) []const u8 {
+    const fill: [n]u8 = @splat('a');
+    return extInfoWith(&fill);
+}
+
+test "ext-info keeps server-sig-algs and counts the other extension" {
+    var f = try Fixture.start(.{ .echo_count = 1 }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    try testing.expectEqual(@as(?wire.NameList, null), f.transport.serverSigAlgs());
+
+    try f.transport.send("\x50after ext info");
+    try testing.expectEqualStrings("\x50after ext info", try f.transport.receive());
+
+    const list = f.transport.serverSigAlgs() orelse return error.TestExpectedSigAlgs;
+    try testing.expectEqualStrings("ssh-ed25519,rsa-sha2-256,rsa-sha2-512", list.text);
+    try testing.expectEqual(@as(u64, 1), f.transport.counters.ext_info);
+    try testing.expectEqual(@as(u64, 1), f.transport.counters.ext_info_ignored);
+}
+
+test "ext-info is not sent to a client that did not ask, and the list stays empty" {
+    var f = try Fixture.start(.{ .ext_info = false, .echo_count = 1 }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    try f.transport.send("\x50quiet");
+    try testing.expectEqualStrings("\x50quiet", try f.transport.receive());
+    try testing.expectEqual(@as(?wire.NameList, null), f.transport.serverSigAlgs());
+    try testing.expectEqual(@as(u64, 0), f.transport.counters.ext_info);
+}
+
+test "ext-info replaces the list on a later message and keeps it when the list is absent" {
+    var f = try Fixture.start(.{
+        .echo_count = 1,
+        .stray_message = comptime extInfoWith("rsa-sha2-512"),
+    }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    try f.transport.send("\x50again");
+    try testing.expectEqualStrings("\x50again", try f.transport.receive());
+    try testing.expectEqualStrings("rsa-sha2-512", f.transport.serverSigAlgs().?.text);
+    try testing.expectEqual(@as(u64, 2), f.transport.counters.ext_info);
+}
+
+test "ext-info with no server-sig-algs leaves the earlier list as it is" {
+    var f = try Fixture.start(.{
+        .echo_count = 1,
+        .stray_message = "\x07\x00\x00\x00\x00",
+    }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    try f.transport.send("\x50empty");
+    try testing.expectEqualStrings("\x50empty", try f.transport.receive());
+    try testing.expectEqualStrings(
+        "ssh-ed25519,rsa-sha2-256,rsa-sha2-512",
+        f.transport.serverSigAlgs().?.text,
+    );
+    try testing.expectEqual(@as(u64, 2), f.transport.counters.ext_info);
+}
+
+test "ext-info with a truncated count is malformed" {
+    var f = try Fixture.start(.{ .echo_count = 0, .ext_info_payload = "\x07\x00\x00" }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    try testing.expectError(error.ExtInfoMalformed, f.transport.receive());
+}
+
+test "ext-info with a truncated value is malformed" {
+    var f = try Fixture.start(.{
+        .echo_count = 0,
+        .ext_info_payload = "\x07\x00\x00\x00\x01\x00\x00\x00\x0fserver-sig-algs\x00\x00\x00\x0aed",
+    }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    try testing.expectError(error.ExtInfoMalformed, f.transport.receive());
+    try testing.expectEqual(@as(?wire.NameList, null), f.transport.serverSigAlgs());
+}
+
+test "ext-info with a value over the bound is too long" {
+    var f = try Fixture.start(.{
+        .echo_count = 0,
+        .ext_info_payload = comptime extInfoFilled(Transport.max_server_sig_algs_bytes + 1),
+    }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    try testing.expectError(error.ExtInfoTooLong, f.transport.receive());
+}
+
+test "ext-info with a value of exactly the bound is kept" {
+    var f = try Fixture.start(.{
+        .echo_count = 0,
+        .ext_info_payload = comptime extInfoFilled(Transport.max_server_sig_algs_bytes),
+    }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    // The server then closes, so the read after the message fails.
+    try testing.expectError(error.EndOfStream, f.transport.receive());
+    try testing.expectEqual(
+        Transport.max_server_sig_algs_bytes,
+        f.transport.serverSigAlgs().?.text.len,
+    );
+}
+
+test "ext-info read after a rekey the client starts right after the handshake" {
+    var f = try Fixture.start(.{ .echo_count = 1 }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    try f.transport.rekey();
+    try testing.expectEqual(@as(u64, 2), f.transport.counters.key_exchanges);
+    try testing.expectEqualStrings(
+        "ssh-ed25519,rsa-sha2-256,rsa-sha2-512",
+        f.transport.serverSigAlgs().?.text,
+    );
+    try testing.expectEqual(@as(u64, 1), f.transport.counters.ext_info);
+
+    try f.transport.send("\x50after");
+    try testing.expectEqualStrings("\x50after", try f.transport.receive());
+}
+
+test "ext-info inside the first key exchange is refused" {
+    var f = try Fixture.start(.{ .ext_info_in_kex = true }, .{});
+    defer f.stop();
+
+    try testing.expectError(error.WrongMessage, f.transport.handshake());
+    try testing.expectEqual(@as(?wire.NameList, null), f.transport.serverSigAlgs());
+}
+
+test "ext-info with two server-sig-algs keeps the last" {
+    var f = try Fixture.start(.{
+        .echo_count = 0,
+        .ext_info_payload = "\x07\x00\x00\x00\x02" ++
+            "\x00\x00\x00\x0fserver-sig-algs\x00\x00\x00\x0bssh-ed25519" ++
+            "\x00\x00\x00\x0fserver-sig-algs\x00\x00\x00\x0crsa-sha2-512",
+    }, .{});
+    defer f.stop();
+
+    try f.transport.handshake();
+    try testing.expectError(error.EndOfStream, f.transport.receive());
+    try testing.expectEqualStrings("rsa-sha2-512", f.transport.serverSigAlgs().?.text);
 }

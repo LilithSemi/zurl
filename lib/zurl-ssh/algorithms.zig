@@ -80,6 +80,10 @@ pub const strict_kex_client = "kex-strict-c-v00@openssh.com";
 /// The marker a server sends to agree to it.
 pub const strict_kex_server = "kex-strict-s-v00@openssh.com";
 
+/// The marker a client sends to ask for `SSH_MSG_EXT_INFO`, RFC 8308
+/// section 2.1.
+pub const ext_info_client = "ext-info-c";
+
 /// The key exchange methods this build can run.
 pub const KexAlgorithm = enum {
     /// Both names above run this one. RFC 8731 section 3 says they are
@@ -100,6 +104,11 @@ pub const offered_kex = [_][]const u8{
     curve25519_sha256_libssh,
     strict_kex_client,
 };
+
+/// `offered_kex` and the `SSH_MSG_EXT_INFO` marker. RFC 8308 section 2.1
+/// allows the marker in the first `SSH_MSG_KEXINIT` of a connection only.
+/// It is never selectable, for the same reason as the strict marker.
+const offered_kex_first = offered_kex ++ [_][]const u8{ext_info_client};
 
 /// The host key names this build can verify, in preference order.
 pub const offered_host_key = [_][]const u8{ "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256" };
@@ -230,11 +239,10 @@ pub fn writeKexinit(
     prefer: hostkey.KeyTypes,
     first: bool,
 ) wire.WriteError![]u8 {
-    _ = first;
     var w: wire.Writer = .init(out);
     try w.byte(@backingInt(messages.Id.kexinit));
     try w.bytes(&cookie);
-    try w.nameList(&offered_kex);
+    try w.nameList(if (first) &offered_kex_first else &offered_kex);
     try w.nameList(&hostKeyOrder(prefer));
     try w.nameList(&offered_cipher);
     try w.nameList(&offered_cipher);
@@ -572,6 +580,23 @@ test "a truncated or wrong KEXINIT is refused and never read past" {
         error.LengthOutOfRange,
         parseKexinit("\x14" ++ &@as([16]u8, @splat(0)) ++ "\xff\xff\xff\xff"),
     );
+}
+
+test "ext-info-c is in the first KEXINIT and not in a rekey" {
+    var storage: [kexinit_bytes]u8 = undefined;
+    const first = try parseKexinit(try writeKexinit(&storage, @splat(0), .empty, true));
+    try testing.expect(first.kex.contains(ext_info_client));
+    try testing.expect(first.kex.contains(strict_kex_client));
+
+    const rekey = try parseKexinit(try writeKexinit(&storage, @splat(0), .empty, false));
+    try testing.expect(!rekey.kex.contains(ext_info_client));
+    try testing.expect(rekey.kex.contains(strict_kex_client));
+}
+
+test "ext-info-c is never selected" {
+    var storage: [512]u8 = undefined;
+    const payload = try writeServerKexinit(&storage, .{ .kex = ext_info_client });
+    try testing.expectError(error.NoCommonKexAlgorithm, negotiate(try parseKexinit(payload), .empty));
 }
 
 test "kexinit_bytes is what writeKexinit needs, and one byte less is not enough" {
