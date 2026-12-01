@@ -55,6 +55,7 @@
 
 const std = @import("std");
 
+const hostkey = @import("hostkey.zig");
 const signer_seam = @import("signer.zig");
 const wire = @import("wire.zig");
 
@@ -362,7 +363,7 @@ pub const PrivateKey = struct {
     pub fn signer(k: *const PrivateKey) Signer {
         return .{
             .ctx = @constCast(k),
-            .algorithm = k.algorithmName(),
+            .key_type = .ed25519,
             .public_blob = k.publicBlob(),
             .sign = signForSigner,
         };
@@ -391,8 +392,15 @@ pub const PrivateKey = struct {
 ///
 /// The two faults of `SignError` are both names `zurl_ssh.signer.Error`
 /// already has, so nothing is lost on the way through.
-fn signForSigner(ctx: ?*anyopaque, message: []const u8, out: []u8) SignerError![]u8 {
+fn signForSigner(
+    ctx: ?*anyopaque,
+    algorithm: hostkey.Algorithm,
+    message: []const u8,
+    out: []u8,
+) SignerError![]u8 {
     const k: *const PrivateKey = @ptrCast(@alignCast(ctx.?));
+    // This key signs with the one algorithm its type has.
+    if (algorithm != .ssh_ed25519) return error.SignatureFailed;
     return k.sign(message, out);
 }
 

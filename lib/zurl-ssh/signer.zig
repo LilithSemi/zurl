@@ -8,7 +8,7 @@
 //! sits in between, so a key in this process and a key in an agent reach
 //! `zurl_ssh.Authenticator` the same way.
 //!
-//! Two things implement it today:
+//! Two things implement it:
 //!
 //! - `zurl_ssh.privatekey.PrivateKey.signer`, for a key this process read
 //!   off disk and holds in its own memory.
@@ -23,6 +23,9 @@
 //! a fault the dial does not stop for.
 
 const std = @import("std");
+
+const hostkey = @import("hostkey.zig");
+const rsa = @import("rsa.zig");
 
 /// Why a signature was not made.
 pub const Error = error{
@@ -48,29 +51,45 @@ pub const Error = error{
 
 /// One thing that can sign for one key.
 ///
-/// `algorithm` and `public_blob` are what a `publickey` request names, so
+/// `key_type` and `public_blob` are what a `publickey` request names, so
 /// they must be the key `sign` will use and not another one. A server
 /// checks the signature against the key the request offered, so a signer
-/// whose three fields do not agree fails at the server with nothing said
-/// about why.
+/// whose fields do not agree fails at the server with nothing said about
+/// why.
+///
+/// The caller picks the signature algorithm for each attempt. An RSA key
+/// signs with `rsa-sha2-256` or `rsa-sha2-512`, and the choice depends on
+/// what the server accepts.
 ///
 /// Both slices must outlive the signer. A `PrivateKey` owns its own, and
 /// an `AgentClient` keeps the blob it chose in its own storage.
 pub const Signer = struct {
     /// Passed back to `sign`.
     ctx: ?*anyopaque = null,
-    /// The public key algorithm name, `ssh-ed25519` in this build.
-    algorithm: []const u8,
+    /// The type of the key, which says what algorithms it can sign with.
+    key_type: hostkey.KeyType,
     /// The public key blob, in the form RFC 4253 section 6.6 gives.
     public_blob: []const u8,
-    /// Signs `message` and writes the signature blob into `out`.
+    /// Signs `message` with `algorithm` and writes the signature blob
+    /// into `out`.
     ///
     /// The blob is the wire form of RFC 4253 section 6.6: the algorithm
     /// name and then the signature, each as a string. The answer points
-    /// into `out`.
+    /// into `out`, which holds `max_signature_bytes`.
     ///
     /// **`message` is every byte RFC 4252 section 7 covers**, the session
     /// identifier at the front included, and a signer signs all of it and
     /// none of it twice.
-    sign: *const fn (ctx: ?*anyopaque, message: []const u8, out: []u8) Error![]u8,
+    sign: *const fn (
+        ctx: ?*anyopaque,
+        algorithm: hostkey.Algorithm,
+        message: []const u8,
+        out: []u8,
+    ) Error![]u8,
 };
+
+/// How many bytes a signature blob needs, at most.
+///
+/// `rsa-sha2-512` at `rsa.max_modulus_bytes`, which is longer than an
+/// ed25519 signature.
+pub const max_signature_bytes = 4 + 12 + 4 + rsa.max_modulus_bytes;

@@ -32,9 +32,10 @@
 //!     try client.connect(io, socket_path, .{});
 //!     defer client.close();
 //!     _ = try client.selectIdentity();
+//!     const signers = [_]zurl_ssh.signer.Signer{client.signer().?};
 //!     authenticator.init(transport, .{
 //!         .user = "git",
-//!         .signer = client.signer(),
+//!         .signers = &signers,
 //!     });
 //!
 //! **The caller passes the socket path, and this file reads no environment
@@ -63,6 +64,7 @@ const std = @import("std");
 const zurl_net = @import("zurl-net");
 
 const agent = @import("agent.zig");
+const hostkey = @import("hostkey.zig");
 const signer_seam = @import("signer.zig");
 
 const Signer = signer_seam.Signer;
@@ -258,9 +260,8 @@ pub fn publicBlob(c: *const AgentClient) ?[]const u8 {
 ///
 /// **Null is the answer and not an assert**, because a caller that offers
 /// a signer with no key behind it would get a refusal from the server and
-/// no idea why. `Authenticator.Options.signer` takes the optional
-/// straight, so a caller writes `.signer = client.signer()` and a client
-/// with no usable key offers no `publickey` attempt at all.
+/// no idea why. A caller puts the signer in `Authenticator.Options.signers`,
+/// and a client with no usable key has none to put there.
 ///
 /// The client must outlive the signer, and `selectIdentity` must not run
 /// again while one is in use: the two slices point into this value.
@@ -268,7 +269,7 @@ pub fn signer(c: *AgentClient) ?Signer {
     if (c.key_blob_len == 0) return null;
     return .{
         .ctx = c,
-        .algorithm = c.algorithmName(),
+        .key_type = .ed25519,
         .public_blob = c.keyBlob(),
         .sign = signForSigner,
     };
@@ -418,8 +419,15 @@ fn receive(c: *AgentClient) Error![]const u8 {
 /// **The detail is kept and not thrown away.** `zurl_ssh.signer.Error` has
 /// three names because an authenticator has three things to do, and the
 /// name of what actually happened goes in `fault` on the way past.
-fn signForSigner(ctx: ?*anyopaque, message: []const u8, out: []u8) signer_seam.Error![]u8 {
+fn signForSigner(
+    ctx: ?*anyopaque,
+    algorithm: hostkey.Algorithm,
+    message: []const u8,
+    out: []u8,
+) signer_seam.Error![]u8 {
     const c: *AgentClient = @ptrCast(@alignCast(ctx.?));
+    // This client offers ed25519 keys only, which sign one way.
+    if (algorithm != .ssh_ed25519) return error.SignerRefused;
     return c.sign(message, out) catch |err| switch (err) {
         // The agent has the key and said no. Section 4.5 gives this for
         // a key it does not hold, for flags it does not support, and for

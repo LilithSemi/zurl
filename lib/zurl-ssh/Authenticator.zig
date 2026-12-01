@@ -13,8 +13,8 @@
 //! 1. `none`, always and first. RFC 4252 section 5.2 makes it the way a
 //!    client learns the server's list, and a server may accept it for an
 //!    account with no credential.
-//! 2. `publickey`, when the caller gave a key. Both phases run: the query
-//!    with no signature, then the signed attempt.
+//! 2. `publickey`, when the caller gave keys. Each key, in order, runs both
+//!    phases: the query with no signature, then the signed attempt.
 //! 3. `password`, when the caller gave one.
 //! 4. `keyboard-interactive`, with the same password, when the caller
 //!    allows it. Many servers offer this where `password` is turned off.
@@ -63,6 +63,7 @@ const Authenticator = @This();
 
 const std = @import("std");
 
+const hostkey = @import("hostkey.zig");
 const privatekey = @import("privatekey.zig");
 const signer_seam = @import("signer.zig");
 const userauth = @import("userauth.zig");
@@ -77,7 +78,20 @@ const Transport = @import("Transport.zig");
 /// the user name, the two constant names, the algorithm name, the public
 /// key blob, and the signature. A `password` request and a
 /// `keyboard-interactive` answer are both smaller.
-pub const max_request_bytes = 2048;
+pub const max_request_bytes =
+    4 + 64 + // the session identifier, with room for a longer hash
+    1 + // the message number
+    4 + userauth.max_user_bytes +
+    4 + userauth.service_connection.len +
+    4 + userauth.Method.keyboard_interactive.name().len +
+    1 + // the boolean
+    4 + "rsa-sha2-512".len +
+    4 + hostkey.max_blob_bytes +
+    4 + signer_seam.max_signature_bytes;
+
+/// How many keys one run may try, `Options.signers` and `Options.key`
+/// together.
+pub const max_signers = 16;
 
 /// How many banners may arrive before one reply.
 pub const max_banner_run = 8;
@@ -105,22 +119,18 @@ pub const Options = struct {
     /// The account to log in as. Never empty, and never longer than
     /// `zurl_ssh.userauth.max_user_bytes`.
     user: []const u8,
-    /// The key a `publickey` attempt signs with, or null for no
-    /// `publickey` attempt. The caller owns it and wipes it.
-    ///
-    /// This is `signer` with the `zurl_ssh.signer.Signer` made for the
-    /// caller. Set one field or the other and never both: two answers to
-    /// one question is `error.TwoPublicKeySigners`.
-    key: ?*const privatekey.PrivateKey = null,
-    /// Whatever holds the private key, for a `publickey` attempt whose
-    /// key is not in this process.
+    /// Whatever holds a private key, for each `publickey` attempt, tried
+    /// in this order and before `key`. At most `max_signers` with `key`.
     ///
     /// **This is how a login through an agent works.**
     /// `zurl_ssh.AgentClient.signer` gives one, and the private key stays
     /// in the agent: this process asks for a signature and never reads a
     /// key file. See `zurl_ssh.signer`, which is the seam both sides meet
     /// at.
-    signer: ?Signer = null,
+    signers: []const Signer = &.{},
+    /// A key this process holds, tried after `signers`, or null for none.
+    /// The caller owns it and wipes it.
+    key: ?*const privatekey.PrivateKey = null,
     /// The password a `password` or `keyboard-interactive` attempt sends,
     /// or null. **The caller owns it and wipes it.**
     password: ?[]const u8 = null,
@@ -151,6 +161,11 @@ pub const Counters = struct {
     failures: u64 = 0,
     /// How many of those said the method worked and more is needed.
     partial_successes: u64 = 0,
+    /// How many keys a `publickey` query was sent for.
+    public_key_keys_tried: u64 = 0,
+    /// How many keys were passed over because the server lists no
+    /// algorithm that key can sign with.
+    public_key_keys_skipped: u64 = 0,
     /// How many times a `publickey` query was answered with a failure, so
     /// no signature was ever made.
     public_key_queries_refused: u64 = 0,
@@ -170,15 +185,13 @@ pub const Error =
     userauth.ParseError ||
     signer_seam.Error ||
     error{
-        /// `Options.key` and `Options.signer` were both set, so the run
-        /// has two answers to one question. A caller's own bug, and an
-        /// error rather than an assert because a caller outside this
-        /// package can reach it.
-        ///
-        /// **Picking one silently is what this refuses to do.** The two
-        /// can name two different keys, and a login with the wrong one
-        /// would fail at the server with nothing said about why.
-        TwoPublicKeySigners,
+        /// `Options.signers` and `Options.key` hold more than `max_signers`
+        /// keys together. A caller's own bug, and nothing was sent.
+        TooManySigners,
+        /// A signer answered with a signature that names an algorithm
+        /// other than the one it was asked for. A server would refuse
+        /// it and say nothing about why.
+        SignatureAlgorithmMismatch,
         /// `authenticate` ran before the transport had a session
         /// identifier. A caller's own bug, and it is an error rather than
         /// an assert because a caller outside this package can reach it.
@@ -309,7 +322,7 @@ pub fn partialSuccess(a: *const Authenticator) bool {
 pub fn authenticate(a: *Authenticator) Error!void {
     if (a.options.user.len == 0) return error.UserNameEmpty;
     if (a.options.user.len > userauth.max_user_bytes) return error.UserNameTooLong;
-    if (a.options.key != null and a.options.signer != null) return error.TwoPublicKeySigners;
+    if (a.keyCount() > max_signers) return error.TooManySigners;
     if (a.transport.sessionId() == null) return error.SessionNotEstablished;
 
     try a.requestService();
@@ -385,7 +398,7 @@ fn attemptNone(a: *Authenticator) Error!bool {
 fn nextMethod(a: *const Authenticator) ?userauth.Method {
     const list: wire.NameList = .{ .text = a.acceptedMethods() };
 
-    if (a.publicKeySigner() != null and
+    if (a.keyCount() != 0 and
         !a.tried.contains(.publickey) and
         list.contains(userauth.Method.publickey.name()))
     {
@@ -407,21 +420,40 @@ fn nextMethod(a: *const Authenticator) ?userauth.Method {
     return null;
 }
 
-/// What signs a `publickey` attempt, or null when the caller gave
-/// nothing to sign with.
-///
-/// `Options.key` is turned into a signer here, so the rest of this file
-/// has one shape to read and never asks where the key lives.
-/// `authenticate` has already refused a caller that set both fields.
-fn publicKeySigner(a: *const Authenticator) ?Signer {
-    if (a.options.signer) |held| return held;
-    if (a.options.key) |key| return key.signer();
-    return null;
+/// How many keys a `publickey` attempt has.
+fn keyCount(a: *const Authenticator) usize {
+    return a.options.signers.len + @intFromBool(a.options.key != null);
 }
 
-/// Runs both phases of a `publickey` attempt, RFC 4252 section 7.
+/// The signer for key `index`: `Options.signers` first, then `Options.key`.
+fn signerAt(a: *const Authenticator, index: usize) Signer {
+    if (index < a.options.signers.len) return a.options.signers[index];
+    return a.options.key.?.signer();
+}
+
+/// Picks the signature algorithm for one key, or null to skip the key.
 ///
-/// Returns true when the server accepted the signature.
+/// An ed25519 key has one algorithm. An RSA key takes `rsa-sha2-512` or
+/// `rsa-sha2-256`, whichever the server lists, and `rsa-sha2-512` when the
+/// server sent no list. `ssh-rsa` is never an answer.
+pub fn chooseAlgorithm(key_type: hostkey.KeyType, server_sig_algs: ?wire.NameList) ?hostkey.Algorithm {
+    switch (key_type) {
+        .ed25519 => return .ssh_ed25519,
+        .rsa => {
+            const list = server_sig_algs orelse return .rsa_sha2_512;
+            if (list.contains(hostkey.name(.rsa_sha2_512))) return .rsa_sha2_512;
+            if (list.contains(hostkey.name(.rsa_sha2_256))) return .rsa_sha2_256;
+            return null;
+        },
+    }
+}
+
+/// Runs a `publickey` attempt, RFC 4252 section 7, for each key in turn.
+///
+/// Each key is tried one time. A refused key moves on to the next one,
+/// and the method is spent when the list ends.
+///
+/// Returns true when the server accepted a signature.
 fn attemptPublicKey(a: *Authenticator) Error!bool {
     // Nothing here is a secret: the session identifier, the public key,
     // and the signature all go on the wire. The buffer is wiped anyway, so
@@ -429,10 +461,27 @@ fn attemptPublicKey(a: *Authenticator) Error!bool {
     // of them left a password behind.
     defer std.crypto.secureZero(u8, &a.request_storage);
 
-    const signer = a.publicKeySigner().?;
+    var index: usize = 0;
+    while (index < a.keyCount()) : (index += 1) {
+        const signer = a.signerAt(index);
+        const algorithm = chooseAlgorithm(signer.key_type, a.transport.serverSigAlgs()) orelse {
+            a.counters.public_key_keys_skipped += 1;
+            continue;
+        };
+        a.counters.public_key_keys_tried += 1;
+        if (try a.attemptOneKey(signer, algorithm)) return true;
+        // A partial success ends the method. The server wants another
+        // method next, and more keys would not give it.
+        if (a.partial_success) return false;
+    }
+    return false;
+}
+
+/// Runs both phases for one key.
+fn attemptOneKey(a: *Authenticator, signer: Signer, algorithm: hostkey.Algorithm) Error!bool {
     const params: userauth.PublicKeyParams = .{
         .user = a.options.user,
-        .algorithm = signer.algorithm,
+        .algorithm = hostkey.name(algorithm),
         .key_blob = signer.public_blob,
     };
 
@@ -490,8 +539,13 @@ fn attemptPublicKey(a: *Authenticator) Error!bool {
     const session_id = a.transport.sessionId() orelse return error.SessionNotEstablished;
     const signed = try userauth.writeSignatureBlob(&a.request_storage, session_id, params);
 
-    var signature_storage: [privatekey.max_signature_bytes]u8 = undefined;
-    const signature = try signer.sign(signer.ctx, signed.blob, &signature_storage);
+    var signature_storage: [signer_seam.max_signature_bytes]u8 = undefined;
+    const signature = try signer.sign(signer.ctx, algorithm, signed.blob, &signature_storage);
+    // An agent can sign with another algorithm than the one asked for,
+    // and the server would refuse the request with no reason.
+    var r: wire.Reader = .init(signature);
+    const named = r.string() catch return error.SignatureAlgorithmMismatch;
+    if (!std.mem.eql(u8, named, params.algorithm)) return error.SignatureAlgorithmMismatch;
     const request = try userauth.finishPublicKeyRequest(&a.request_storage, signed, signature);
 
     a.counters.attempts += 1;
@@ -669,23 +723,9 @@ fn recordFailure(a: *Authenticator, payload: []const u8) Error!void {
 
 const testing = std.testing;
 
-test "the request buffer holds the largest request this build sends" {
-    // The signed `publickey` request is the largest, and it is the one
-    // that must fit. A bound that was too small would show up as
-    // `error.NoSpaceLeft` against a real server and never in a fixture.
-    const largest =
-        4 + 64 + // the session identifier, with room for a longer hash
-        1 + // the message number
-        4 + userauth.max_user_bytes +
-        4 + userauth.service_connection.len +
-        4 + userauth.Method.keyboard_interactive.name().len +
-        1 + // the boolean
-        4 + "ssh-ed25519".len +
-        4 + privatekey.max_public_blob_bytes +
-        4 + privatekey.max_signature_bytes;
-    try testing.expect(largest <= max_request_bytes);
-
-    // And a `password` request, which is the other long one.
+test "the request buffer holds a password request" {
+    // The signed `publickey` request is the largest, and its bound is
+    // the sum of its parts. The password request is the other long one.
     const password_request =
         1 +
         4 + userauth.max_user_bytes +
@@ -702,4 +742,26 @@ test "the banner storage holds a whole banner after the filter" {
     const input: [userauth.max_banner_bytes]u8 = @splat(0x1b);
     const safe = userauth.sanitizeBanner(&out, &input);
     try testing.expectEqual(input.len, safe.len);
+}
+
+test "the algorithm for a key follows the server's list" {
+    const none: ?wire.NameList = null;
+    try testing.expectEqual(
+        @as(?hostkey.Algorithm, .ssh_ed25519),
+        chooseAlgorithm(.ed25519, .{ .text = "rsa-sha2-256" }),
+    );
+    try testing.expectEqual(@as(?hostkey.Algorithm, .ssh_ed25519), chooseAlgorithm(.ed25519, none));
+    try testing.expectEqual(
+        @as(?hostkey.Algorithm, .rsa_sha2_256),
+        chooseAlgorithm(.rsa, .{ .text = "rsa-sha2-256" }),
+    );
+    try testing.expectEqual(
+        @as(?hostkey.Algorithm, .rsa_sha2_512),
+        chooseAlgorithm(.rsa, .{ .text = "rsa-sha2-512,rsa-sha2-256" }),
+    );
+    try testing.expectEqual(
+        @as(?hostkey.Algorithm, null),
+        chooseAlgorithm(.rsa, .{ .text = "ssh-ed25519" }),
+    );
+    try testing.expectEqual(@as(?hostkey.Algorithm, .rsa_sha2_512), chooseAlgorithm(.rsa, none));
 }

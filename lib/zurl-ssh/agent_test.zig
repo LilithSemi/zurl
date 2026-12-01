@@ -26,11 +26,13 @@ const Authenticator = @import("Authenticator.zig");
 const Transport = @import("Transport.zig");
 const agent = @import("agent.zig");
 const privatekey = @import("privatekey.zig");
+const signer_seam = @import("signer.zig");
 const test_server = @import("test_server.zig");
 const wire = @import("wire.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const testing = std.testing;
+const Signer = signer_seam.Signer;
 
 /// The seed of the key the agent fixture signs with. A constant, so every
 /// run offers the same public key and a test can pin its blob.
@@ -320,7 +322,7 @@ test "an agent holding an RSA key and an ed25519 key gives back the ed25519 one"
     try testing.expectEqual(@as(u64, 1), f.client.counters.identities_skipped);
 
     const signer = f.client.signer().?;
-    try testing.expectEqualStrings("ssh-ed25519", signer.algorithm);
+    try testing.expectEqual(hostkey.KeyType.ed25519, signer.key_type);
     try testing.expectEqualSlices(u8, f.fake.keyBlob(), signer.public_blob);
 }
 
@@ -356,7 +358,7 @@ test "a signature the agent refuses reaches the caller by name" {
     const signer = f.client.signer().?;
     try testing.expectError(
         error.SignerRefused,
-        signer.sign(signer.ctx, "a message", &out),
+        signer.sign(signer.ctx, .ssh_ed25519, "a message", &out),
     );
     try testing.expectEqual(@as(?AgentClient.Error, error.AgentRefused), f.client.fault);
 }
@@ -444,10 +446,11 @@ test "a publickey login completes with the signature the agent returned" {
     defer transport.deinit();
 
     const authenticator = try testing.allocator.create(Authenticator);
+    const signers = [_]Signer{f.client.signer().?};
     defer testing.allocator.destroy(authenticator);
     authenticator.init(transport, .{
         .user = "alice",
-        .signer = f.client.signer(),
+        .signers = &signers,
     });
     defer authenticator.deinit();
 
@@ -466,45 +469,6 @@ test "a publickey login completes with the signature the agent returned" {
     var r: wire.Reader = .init(signed);
     const session_id = try r.string();
     try testing.expectEqualSlices(u8, transport.sessionId().?, session_id);
-}
-
-test "a caller that names a key and a signer at once is refused" {
-    // **Two answers to one question, and picking one silently is what
-    // this refuses to do.** The two can name two different keys.
-    const server = try testing.allocator.create(test_server);
-    defer testing.allocator.destroy(server);
-    try server.start(.{ .auth = .{ .accept_none = false, .methods = "publickey" } });
-    defer server.stop();
-
-    const endpoint = try testing.allocator.create(test_server.Endpoint);
-    defer testing.allocator.destroy(endpoint);
-    try endpoint.connect(server.port());
-    defer endpoint.close();
-
-    const transport = try testing.allocator.create(Transport);
-    defer testing.allocator.destroy(transport);
-    try transport.init(testing.allocator, testing.io, endpoint.channel(), .{
-        .peer = .{ .host = "fixture.test", .port = 22 },
-        .verifier = server.verifier(),
-    });
-    defer transport.deinit();
-    try transport.handshake();
-
-    const key = try testing.allocator.create(privatekey.PrivateKey);
-    defer testing.allocator.destroy(key);
-    try privatekey.parse(key, testing.allocator, privatekey.test_plain_key, null);
-    defer key.deinit();
-
-    const authenticator = try testing.allocator.create(Authenticator);
-    defer testing.allocator.destroy(authenticator);
-    authenticator.init(transport, .{
-        .user = "alice",
-        .key = key,
-        .signer = key.signer(),
-    });
-    defer authenticator.deinit();
-
-    try testing.expectError(error.TwoPublicKeySigners, authenticator.authenticate());
 }
 
 const Client = @import("Client.zig");

@@ -19,12 +19,15 @@ const std = @import("std");
 
 const Authenticator = @import("Authenticator.zig");
 const Transport = @import("Transport.zig");
+const hostkey = @import("hostkey.zig");
+const signer_seam = @import("signer.zig");
 const privatekey = @import("privatekey.zig");
 const test_server = @import("test_server.zig");
 const userauth = @import("userauth.zig");
 const wire = @import("wire.zig");
 
 const testing = std.testing;
+const Signer = signer_seam.Signer;
 
 /// One fixture, one transport, one authenticator, and one key.
 ///
@@ -631,4 +634,94 @@ test "the encrypted key file signs the same way the plain one does" {
     try transport.handshake();
     try authenticator.authenticate();
     try testing.expect(authenticator.authenticated());
+}
+
+/// A second ed25519 key that signs in this process, so a test has a
+/// signer the fixture does not accept.
+const SideKey = struct {
+    pair: std.crypto.sign.Ed25519.KeyPair,
+    blob_storage: [64]u8 = undefined,
+    blob_len: usize = 0,
+    answer_name: []const u8 = "ssh-ed25519",
+
+    fn init(seed_byte: u8) !SideKey {
+        const seed: [32]u8 = @splat(seed_byte);
+        var k: SideKey = .{ .pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed) };
+        var w: wire.Writer = .init(&k.blob_storage);
+        try w.string("ssh-ed25519");
+        try w.string(&k.pair.public_key.toBytes());
+        k.blob_len = w.written().len;
+        return k;
+    }
+
+    fn signer(k: *SideKey) Signer {
+        return .{
+            .ctx = k,
+            .key_type = .ed25519,
+            .public_blob = k.blob_storage[0..k.blob_len],
+            .sign = sign,
+        };
+    }
+
+    fn sign(
+        ctx: ?*anyopaque,
+        _: hostkey.Algorithm,
+        message: []const u8,
+        out: []u8,
+    ) signer_seam.Error![]u8 {
+        const k: *SideKey = @ptrCast(@alignCast(ctx.?));
+        const signature = k.pair.sign(message, null) catch return error.SignatureFailed;
+        var w: wire.Writer = .init(out);
+        w.string(k.answer_name) catch return error.NoSpaceLeft;
+        w.string(&signature.toBytes()) catch return error.NoSpaceLeft;
+        return w.written();
+    }
+};
+
+test "the second key logs in when the server takes only the second" {
+    var f = try Fixture.start(
+        .{ .public_key = own_key, .methods = "publickey" },
+        .{ .user = "alice" },
+    );
+    defer f.stop();
+
+    var first = try SideKey.init(0x42);
+    const signers = [_]Signer{ first.signer(), f.key.signer() };
+    f.authenticator.options.signers = &signers;
+
+    try f.run();
+    try testing.expect(f.authenticator.authenticated());
+    try testing.expectEqual(@as(u64, 2), f.authenticator.counters.public_key_keys_tried);
+    try testing.expectEqual(@as(u64, 0), f.authenticator.counters.public_key_keys_skipped);
+}
+
+test "a signature that names another algorithm is refused before it is sent" {
+    var f = try Fixture.start(
+        .{ .public_key = own_key, .methods = "publickey" },
+        .{ .user = "alice" },
+    );
+    defer f.stop();
+
+    var liar = try SideKey.init(0x42);
+    liar.answer_name = "rsa-sha2-512";
+    const signers = [_]Signer{liar.signer()};
+    f.authenticator.options.signers = &signers;
+
+    try testing.expectError(error.SignatureAlgorithmMismatch, f.run());
+}
+
+test "more signers than the bound is refused before anything is sent" {
+    var f = try Fixture.start(
+        .{ .public_key = own_key, .methods = "publickey" },
+        .{ .user = "alice" },
+    );
+    defer f.stop();
+
+    var side = try SideKey.init(0x42);
+    const signers: [Authenticator.max_signers + 1]Signer = @splat(side.signer());
+    f.authenticator.options.signers = &signers;
+
+    // No handshake ran, so any send would have failed with another name.
+    try testing.expectError(error.TooManySigners, f.authenticator.authenticate());
+    try testing.expectEqual(@as(u64, 0), f.authenticator.counters.attempts);
 }

@@ -156,7 +156,11 @@ pub const Error =
     Authenticator.Error ||
     Channel.InitError ||
     Channel.Error ||
-    keyfile.LoadError;
+    keyfile.LoadError ||
+    error{
+        /// `Options.signer` and a key path or passphrase were both set.
+        TwoPublicKeySigners,
+    };
 
 /// Which step stopped.
 ///
@@ -372,7 +376,7 @@ pub fn open(c: *Client, gpa: std.mem.Allocator, io: Io, options: Options) Error!
     c.authenticator.init(&c.transport, .{
         .user = options.user,
         .key = if (c.key) |*held| held else null,
-        .signer = options.signer,
+        .signers = if (options.signer) |*held| held[0..1] else &.{},
         .password = options.password,
         .banner = options.banner,
     });
