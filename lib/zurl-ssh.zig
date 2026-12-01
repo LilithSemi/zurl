@@ -21,20 +21,19 @@
 //! | MAC | implicit in both ciphers | every named MAC |
 //! | compression | `none` | `zlib`, `zlib@openssh.com` |
 //!
-//! RSA is refused because `std.crypto` carries no RSA signer.
-//! `std.crypto.Certificate` verifies RSA for TLS and exposes nothing a
-//! host key check could call. A client that accepted an RSA host key and
-//! did not verify the signature would be worse than one that refuses, so
+//! RSA host keys and RSA key files are refused for now. `zurl_ssh.rsa`
+//! signs and verifies, but nothing wires it into the host key check or the
+//! key file reader yet. A client that accepted an RSA host key and did not
+//! verify the signature would be worse than one that refuses, so
 //! `zurl_ssh.hostkey.refusalFor` names each refused algorithm and says
 //! why.
 //!
 //! **That limit is on the host key and on a key file, and not on an
 //! agent.** `AgentClient` asks an agent for the signature, so client
-//! authentication through an agent needs no signer from `std.crypto` at
+//! authentication through an agent needs no signing code here at
 //! all, and an RSA key in the agent would work if
-//! `zurl_ssh.agent.Identity.usable` were widened to name it. The host key
-//! check is a different problem and it stays unsolved. Reading the two as
-//! one makes this look larger than it is.
+//! `zurl_ssh.agent.Identity.usable` were widened to name it. Reading the
+//! two as one makes this look larger than it is.
 //!
 //! **Host key trust is the caller's decision and there is no way to skip
 //! it.** Verifying the server's signature over the exchange hash proves
@@ -90,6 +89,9 @@ pub const kex = @import("zurl-ssh/kex.zig");
 /// The host key: what this build verifies, what it refuses by name, and
 /// where the trust decision is made.
 pub const hostkey = @import("zurl-ssh/hostkey.zig");
+
+/// RSASSA-PKCS1-v1_5 sign and verify with SHA-256 and SHA-512, RFC 8332.
+pub const rsa = @import("zurl-ssh/rsa.zig");
 
 /// RFC 4252 over one `Transport`: the service request, the methods, and
 /// the banner.
@@ -151,6 +153,7 @@ test {
     _ = algorithms;
     _ = kex;
     _ = hostkey;
+    _ = rsa;
     _ = Authenticator;
     _ = userauth;
     _ = privatekey;
