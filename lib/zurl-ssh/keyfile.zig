@@ -20,10 +20,10 @@
 //! the first one that opens wins.
 //!
 //! **A key type this build cannot sign with is still opened and still
-//! named.** `id_rsa` is in the default list on purpose. A user with only
-//! an RSA key gets `PrivateKeyAlgorithmUnsupported` and the reason
-//! `zurl_ssh.privatekey.refusalFor` holds, which is a better answer than
-//! "no key found".
+//! named.** `id_ecdsa` and `id_dsa` are in the default list on purpose. A
+//! user with only an ECDSA key gets `PrivateKeyAlgorithmUnsupported` and
+//! the reason `zurl_ssh.privatekey.refusalFor` holds, which is a better
+//! answer than "no key found".
 //!
 //! **The text of a key file is a secret at rest.** `Opened.close` wipes
 //! the whole buffer with `std.crypto.secureZero` before it frees it, and
@@ -307,14 +307,14 @@ test "the default names are tried in order, and the first that opens wins" {
     try testing.expectEqualStrings("plain@zurl.test", key.comment());
 }
 
-test "a user with only an RSA key is told which key was found and why it is refused" {
-    // **This is why `id_rsa` is in the default list.** A search that only
+test "a user with only an ECDSA key is told which key was found and why it is refused" {
+    // **This is why `id_ecdsa` is in the default list.** A search that only
     // named `id_ed25519` would answer "no key found" for a user whose key
     // is plainly there.
     var home: Home = undefined;
     try home.init();
     defer home.deinit();
-    try home.put("id_rsa", privatekey.test_rsa_key);
+    try home.put("id_ecdsa", privatekey.test_ecdsa_key);
 
     var path_storage: [max_path_bytes]u8 = undefined;
     var key: privatekey.PrivateKey = undefined;
@@ -326,6 +326,26 @@ test "a user with only an RSA key is told which key was found and why it is refu
         null,
         &path_storage,
     ));
+}
+
+test "a user with only an RSA key has it read" {
+    var home: Home = undefined;
+    try home.init();
+    defer home.deinit();
+    try home.put("id_rsa", privatekey.test_rsa_key);
+
+    var path_storage: [max_path_bytes]u8 = undefined;
+    var key: privatekey.PrivateKey = undefined;
+    _ = try load(
+        &key,
+        testing.allocator,
+        testing.io,
+        .{ .home = home.root() },
+        null,
+        &path_storage,
+    );
+    defer key.deinit();
+    try testing.expectEqual(@import("hostkey.zig").KeyType.rsa, key.keyType());
 }
 
 test "an explicit path is the only candidate, and never falls back" {

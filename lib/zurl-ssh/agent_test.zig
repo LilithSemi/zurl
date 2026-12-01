@@ -25,7 +25,6 @@ const AgentClient = @import("AgentClient.zig");
 const Authenticator = @import("Authenticator.zig");
 const Transport = @import("Transport.zig");
 const agent = @import("agent.zig");
-const privatekey = @import("privatekey.zig");
 const signer_seam = @import("signer.zig");
 const test_server = @import("test_server.zig");
 const wire = @import("wire.zig");
@@ -349,7 +348,7 @@ test "a signature the agent refuses reaches the caller by name" {
     defer f.stop();
 
     _ = try f.client.selectIdentity();
-    var out: [privatekey.max_signature_bytes]u8 = undefined;
+    var out: [signer_seam.max_signature_bytes]u8 = undefined;
     try testing.expectError(error.AgentRefused, f.client.sign("a message", &out));
     try testing.expectEqual(@as(u64, 1), f.client.counters.sign_refusals);
 
@@ -408,7 +407,7 @@ test "a request before connect, and one after close, are refused by name" {
     defer f.stop();
     _ = try f.client.selectIdentity();
     f.client.close();
-    var out: [privatekey.max_signature_bytes]u8 = undefined;
+    var out: [signer_seam.max_signature_bytes]u8 = undefined;
     try testing.expectError(error.AgentNotConnected, f.client.sign("a message", &out));
 }
 

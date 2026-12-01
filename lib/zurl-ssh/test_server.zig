@@ -1187,7 +1187,7 @@ fn checkSignature(
     // check it. Without this a client could write any name it liked there
     // and still be accepted, and the tests would not pin the one field
     // that names the signature scheme.
-    if (!std.mem.eql(u8, algorithm, "ssh-ed25519")) return false;
+    const named = hostkey.fromName(algorithm) orelse return false;
 
     var storage: [4096]u8 = undefined;
     var w: wire.Writer = .init(&storage);
@@ -1201,9 +1201,9 @@ fn checkSignature(
     try w.string(blob);
 
     // The user's public key has the same wire form as a host key, so the
-    // host key reader is what reads it.
-    const key = hostkey.parse(blob, .ssh_ed25519) catch return false;
-    hostkey.verify(key, .ssh_ed25519, signature_blob, w.written()) catch return false;
+    // host key reader is what reads it, for ed25519 and for RSA alike.
+    const key = hostkey.parse(blob, named) catch return false;
+    hostkey.verify(key, named, signature_blob, w.written()) catch return false;
     return true;
 }
 

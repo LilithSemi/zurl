@@ -23,14 +23,14 @@
 //!
 //! RSA host keys are verified with `zurl_ssh.rsa`, under `rsa-sha2-512`
 //! and `rsa-sha2-256`. The SHA-1 `ssh-rsa` signature is refused by name,
-//! and `zurl_ssh.hostkey.refusalFor` says why. RSA key files are not read
-//! yet.
+//! and `zurl_ssh.hostkey.refusalFor` says why. RSA key files are read and
+//! signed with by `zurl_ssh.privatekey`, in the `openssh-key-v1` form and
+//! in the unencrypted PKCS#1 PEM form.
 //!
-//! **That limit is on a key file, and not on an agent.** `AgentClient`
-//! asks an agent for the signature, so client authentication through an
-//! agent needs no signing code here at all, and an RSA key in the agent
-//! would work if `zurl_ssh.agent.Identity.usable` were widened to name it.
-//! Reading the two as one makes this look larger than it is.
+//! `AgentClient` asks an agent for the signature, and it asks for
+//! `ssh-ed25519` only. An RSA key in the agent would work if
+//! `zurl_ssh.agent.Identity.usable` were widened to name it, together with
+//! the adapter.
 //!
 //! **Host key trust is the caller's decision and there is no way to skip
 //! it.** Verifying the server's signature over the exchange hash proves

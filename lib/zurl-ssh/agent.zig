@@ -27,16 +27,15 @@
 //! nothing in this file asserts on what an answer holds. A malformed
 //! answer is a named refusal.
 //!
-//! **RSA is not a limit on this path.** The agent signs, so a client
-//! authenticating through an agent needs no RSA signer from `std.crypto`,
-//! and an RSA key in the agent would work if the filter here were widened
-//! to name it. RSA is still a limit on **host key verification**, which is
-//! a different problem in `zurl_ssh.hostkey` and stays unsolved. The two
-//! must not be read as one.
+//! **RSA is not a limit on this path.** The agent signs, so an RSA key in
+//! the agent would work if the filter here were widened to name it. The
+//! signer adapter of `zurl_ssh.AgentClient` asks for ed25519 signatures
+//! only, so the filter stays at `ssh-ed25519` until it asks for the
+//! `rsa-sha2` flags too.
 
 const std = @import("std");
 
-const privatekey = @import("privatekey.zig");
+const hostkey = @import("hostkey.zig");
 const wire = @import("wire.zig");
 
 /// The environment variable that names the agent's socket, by the
@@ -270,13 +269,13 @@ pub const Identity = struct {
 
     /// Whether this build can sign with a key of this type.
     ///
-    /// True for `ssh-ed25519` and nothing else, which is the one host key
-    /// and client key algorithm this build carries. See
-    /// `zurl_ssh.privatekey.Algorithm`, which holds that list, so widening
-    /// it there widens it here as well.
+    /// True for `ssh-ed25519` and nothing else. `zurl_ssh.privatekey` signs
+    /// with RSA keys as well, and the adapter of `zurl_ssh.AgentClient`
+    /// signs for `ssh-ed25519` only, so an RSA identity handed to it would
+    /// fail at the signature. Widen this with the adapter.
     pub fn usable(identity: Identity) bool {
         const name = identity.algorithm() orelse return false;
-        return privatekey.Algorithm.fromName(name) != null;
+        return hostkey.keyTypeFromName(name) == .ed25519;
     }
 };
 
