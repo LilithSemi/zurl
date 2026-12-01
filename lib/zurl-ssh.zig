@@ -16,24 +16,21 @@
 //! | category | supported | refused |
 //! | --- | --- | --- |
 //! | key exchange | `curve25519-sha256`, `curve25519-sha256@libssh.org` | everything else |
-//! | host key | `ssh-ed25519` | `ssh-rsa`, `rsa-sha2-256`, `rsa-sha2-512`, `ssh-dss`, the three `ecdsa-sha2-nistp*` |
+//! | host key | `ssh-ed25519`, `rsa-sha2-512`, `rsa-sha2-256` | `ssh-rsa` signatures, `ssh-dss`, the three `ecdsa-sha2-nistp*` |
 //! | cipher | `aes256-gcm@openssh.com`, `chacha20-poly1305@openssh.com` | everything else |
 //! | MAC | implicit in both ciphers | every named MAC |
 //! | compression | `none` | `zlib`, `zlib@openssh.com` |
 //!
-//! RSA host keys and RSA key files are refused for now. `zurl_ssh.rsa`
-//! signs and verifies, but nothing wires it into the host key check or the
-//! key file reader yet. A client that accepted an RSA host key and did not
-//! verify the signature would be worse than one that refuses, so
-//! `zurl_ssh.hostkey.refusalFor` names each refused algorithm and says
-//! why.
+//! RSA host keys are verified with `zurl_ssh.rsa`, under `rsa-sha2-512`
+//! and `rsa-sha2-256`. The SHA-1 `ssh-rsa` signature is refused by name,
+//! and `zurl_ssh.hostkey.refusalFor` says why. RSA key files are not read
+//! yet.
 //!
-//! **That limit is on the host key and on a key file, and not on an
-//! agent.** `AgentClient` asks an agent for the signature, so client
-//! authentication through an agent needs no signing code here at
-//! all, and an RSA key in the agent would work if
-//! `zurl_ssh.agent.Identity.usable` were widened to name it. Reading the
-//! two as one makes this look larger than it is.
+//! **That limit is on a key file, and not on an agent.** `AgentClient`
+//! asks an agent for the signature, so client authentication through an
+//! agent needs no signing code here at all, and an RSA key in the agent
+//! would work if `zurl_ssh.agent.Identity.usable` were widened to name it.
+//! Reading the two as one makes this look larger than it is.
 //!
 //! **Host key trust is the caller's decision and there is no way to skip
 //! it.** Verifying the server's signature over the exchange hash proves
@@ -174,7 +171,7 @@ test {
 
 test "the package names only the algorithms it can run" {
     try std.testing.expectEqual(@as(usize, 2), algorithms.supported_kex.len);
-    try std.testing.expectEqual(@as(usize, 1), algorithms.offered_host_key.len);
+    try std.testing.expectEqual(@as(usize, 3), algorithms.offered_host_key.len);
     try std.testing.expectEqual(@as(usize, 2), algorithms.offered_cipher.len);
     try std.testing.expectEqual(@as(usize, 0), algorithms.offered_mac.len);
     try std.testing.expectEqual(@as(usize, 1), algorithms.offered_compression.len);

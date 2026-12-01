@@ -16,11 +16,12 @@
 //! compile. A later task that adds `known_hosts` writes a `Verifier` and
 //! changes nothing else.
 //!
-//! **What this build supports, and what it refuses by name.** Only
-//! `ssh-ed25519`. `std.crypto` carries no RSA signer, so `ssh-rsa` and
-//! `rsa-sha2-256` and `rsa-sha2-512` cannot be verified here at all, and a
-//! client that accepted them without verifying would be worse than one
-//! that refuses. `refusalFor` names each one and says why, so a user gets
+//! **What this build supports, and what it refuses by name.** Two key
+//! types, `ssh-ed25519` and `ssh-rsa`, and three signature algorithms.
+//! `KeyType` names what a key is and `Algorithm` names how it signs, so
+//! one RSA key gives `rsa-sha2-512` and `rsa-sha2-256`. The SHA-1
+//! `ssh-rsa` signature is a refusal, and so are DSA, ECDSA and the host
+//! certificates. `refusalFor` names each one and says why, so a user gets
 //! a reason instead of a blank negotiation failure.
 //!
 //! What this module does not own: it reads no file and it asks no
@@ -29,20 +30,49 @@
 
 const std = @import("std");
 
+const rsa = @import("rsa.zig");
 const wire = @import("wire.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// The host key algorithms this build can verify.
+/// What a host key is. The key type decides the blob and the
+/// `known_hosts` type field.
+pub const KeyType = enum {
+    ed25519,
+    rsa,
+};
+
+/// The name of `t` in a key blob and in a `known_hosts` line.
+pub fn keyTypeName(t: KeyType) []const u8 {
+    return switch (t) {
+        .ed25519 => "ssh-ed25519",
+        .rsa => "ssh-rsa",
+    };
+}
+
+/// The key type `text` names, or null.
+pub fn keyTypeFromName(text: []const u8) ?KeyType {
+    inline for (@typeInfo(KeyType).@"enum".field_names) |field_name| {
+        const candidate: KeyType = @field(KeyType, field_name);
+        if (std.mem.eql(u8, text, keyTypeName(candidate))) return candidate;
+    }
+    return null;
+}
+
+/// The host key signature algorithms this build can verify.
 pub const Algorithm = enum {
     ssh_ed25519,
+    rsa_sha2_512,
+    rsa_sha2_256,
 };
 
 /// The name of `a` on the wire.
 pub fn name(a: Algorithm) []const u8 {
     return switch (a) {
         .ssh_ed25519 => "ssh-ed25519",
+        .rsa_sha2_512 => "rsa-sha2-512",
+        .rsa_sha2_256 => "rsa-sha2-256",
     };
 }
 
@@ -55,13 +85,29 @@ pub fn fromName(text: []const u8) ?Algorithm {
     return null;
 }
 
+/// The type of key that signs with `a`.
+pub fn keyTypeOf(a: Algorithm) KeyType {
+    return switch (a) {
+        .ssh_ed25519 => .ed25519,
+        .rsa_sha2_512, .rsa_sha2_256 => .rsa,
+    };
+}
+
+fn rsaHash(a: Algorithm) rsa.Hash {
+    return switch (a) {
+        .rsa_sha2_512 => .sha512,
+        .rsa_sha2_256 => .sha256,
+        .ssh_ed25519 => unreachable,
+    };
+}
+
 /// Why this build cannot use a host key algorithm a server offered, in
 /// words a user can act on.
 ///
 /// **A negotiation that fails with no reason is a bug report nobody can
 /// answer.** A server that offers `ssh-rsa` and nothing else gets a
 /// message that says which algorithm and why, so the user knows to add an
-/// Ed25519 host key rather than to guess.
+/// `rsa-sha2-512` or Ed25519 host key rather than to guess.
 ///
 /// Null for a name this build has never heard of, which needs no
 /// explanation past "not offered".
@@ -69,15 +115,7 @@ pub fn refusalFor(text: []const u8) ?[]const u8 {
     const table = [_]struct { algorithm: []const u8, reason: []const u8 }{
         .{
             .algorithm = "ssh-rsa",
-            .reason = "zurl carries no RSA verifier, and Zig's standard library has none outside TLS",
-        },
-        .{
-            .algorithm = "rsa-sha2-256",
-            .reason = "zurl carries no RSA verifier, and Zig's standard library has none outside TLS",
-        },
-        .{
-            .algorithm = "rsa-sha2-512",
-            .reason = "zurl carries no RSA verifier, and Zig's standard library has none outside TLS",
+            .reason = "an RSA signature with SHA-1 is broken, and OpenSSH 8.8 turned it off, so the server needs rsa-sha2-512 or rsa-sha2-256",
         },
         .{
             .algorithm = "ssh-dss",
@@ -85,15 +123,15 @@ pub fn refusalFor(text: []const u8) ?[]const u8 {
         },
         .{
             .algorithm = "ecdsa-sha2-nistp256",
-            .reason = "zurl offers Ed25519 host keys only",
+            .reason = "zurl offers Ed25519 and RSA host keys only",
         },
         .{
             .algorithm = "ecdsa-sha2-nistp384",
-            .reason = "zurl offers Ed25519 host keys only",
+            .reason = "zurl offers Ed25519 and RSA host keys only",
         },
         .{
             .algorithm = "ecdsa-sha2-nistp521",
-            .reason = "zurl offers Ed25519 host keys only",
+            .reason = "zurl offers Ed25519 and RSA host keys only",
         },
         .{
             .algorithm = "ssh-ed25519-cert-v01@openssh.com",
@@ -121,22 +159,64 @@ pub const ParseError = wire.ReadError || error{
     /// The 32 bytes are not a point on the curve, or they are not the
     /// canonical form of one.
     HostKeyNotCanonical,
+    /// The RSA modulus has fewer than `rsa.min_modulus_bits` bits.
+    HostKeyRsaModulusTooSmall,
+    /// The RSA modulus has more than `rsa.max_modulus_bits` bits.
+    HostKeyRsaModulusTooLarge,
+};
+
+/// How many bytes of public exponent a host key may carry. Real keys use
+/// 65537 or 3.
+pub const max_exponent_bytes = 4;
+
+/// An RSA host key, with its own copy of the bytes.
+///
+/// The transport keeps the key after it reuses the buffer the blob came
+/// in, so the key cannot point into the blob.
+pub const RsaKey = struct {
+    n_storage: [rsa.max_modulus_bytes]u8,
+    n_len: usize,
+    e_storage: [max_exponent_bytes]u8,
+    e_len: usize,
+
+    /// A view for `rsa.PublicKey` calls. It points into `k`.
+    pub fn view(k: *const RsaKey) rsa.PublicKey {
+        return .{ .n = k.n_storage[0..k.n_len], .e = k.e_storage[0..k.e_len] };
+    }
 };
 
 /// A server's host key, read out of the blob it sent.
-pub const PublicKey = union(Algorithm) {
-    ssh_ed25519: Ed25519.PublicKey,
+pub const PublicKey = union(KeyType) {
+    ed25519: Ed25519.PublicKey,
+    rsa: RsaKey,
 
-    /// Which algorithm this key is.
-    pub fn algorithm(key: PublicKey) Algorithm {
+    /// Which type of key this is.
+    pub fn keyType(key: PublicKey) KeyType {
         return std.meta.activeTag(key);
     }
 };
 
+/// The most bytes a host key blob can have, for `ssh-rsa` at
+/// `rsa.max_modulus_bytes`.
+///
+/// The parts are the type name, the exponent, and the modulus with the
+/// zero byte an `mpint` puts in front of a value with its top bit set.
+/// Each is a string with a four byte length.
+pub const max_blob_bytes = string_head + "ssh-rsa".len +
+    string_head + 1 + max_exponent_bytes +
+    string_head + 1 + rsa.max_modulus_bytes;
+
+/// The most bytes a signature blob can have, for `rsa-sha2-512` at
+/// `rsa.max_modulus_bytes`.
+pub const max_signature_blob_bytes = string_head + "rsa-sha2-512".len +
+    string_head + rsa.max_modulus_bytes;
+
+const string_head = 4;
+
 /// Reads a host key blob, RFC 4253 section 6.6 and RFC 8709 section 4.
 ///
 /// `expected` is the algorithm the negotiation chose. The blob names its
-/// own algorithm, and the two must agree.
+/// own key type, and that must be the type `expected` signs with.
 ///
 /// The blob is the byte string the server sent as `K_S`, and it goes into
 /// the exchange hash exactly as it arrived. This function reads it and
@@ -144,17 +224,34 @@ pub const PublicKey = union(Algorithm) {
 pub fn parse(blob: []const u8, expected: Algorithm) ParseError!PublicKey {
     var r: wire.Reader = .init(blob);
     const declared = try r.string();
-    const found = fromName(declared) orelse return error.HostKeyAlgorithmUnsupported;
-    if (found != expected) return error.HostKeyAlgorithmMismatch;
+    const found = keyTypeFromName(declared) orelse return error.HostKeyAlgorithmUnsupported;
+    if (found != keyTypeOf(expected)) return error.HostKeyAlgorithmMismatch;
 
     switch (found) {
-        .ssh_ed25519 => {
+        .ed25519 => {
             const bytes = try r.string();
             if (bytes.len != Ed25519.PublicKey.encoded_length) return error.HostKeyMalformed;
             if (!r.atEnd()) return error.HostKeyMalformed;
             const key = Ed25519.PublicKey.fromBytes(bytes[0..Ed25519.PublicKey.encoded_length].*) catch
                 return error.HostKeyNotCanonical;
-            return .{ .ssh_ed25519 = key };
+            return .{ .ed25519 = key };
+        },
+        .rsa => {
+            const e_mpint = try r.string();
+            const n_mpint = try r.string();
+            if (!r.atEnd()) return error.HostKeyMalformed;
+            const parsed = rsa.PublicKey.fromMpints(n_mpint, e_mpint) catch |err| return switch (err) {
+                error.RsaModulusTooSmall => error.HostKeyRsaModulusTooSmall,
+                error.RsaModulusTooLarge => error.HostKeyRsaModulusTooLarge,
+                else => error.HostKeyMalformed,
+            };
+            if (parsed.e.len > max_exponent_bytes) return error.HostKeyMalformed;
+            var key: RsaKey = undefined;
+            key.n_len = parsed.n.len;
+            key.e_len = parsed.e.len;
+            @memcpy(key.n_storage[0..key.n_len], parsed.n);
+            @memcpy(key.e_storage[0..key.e_len], parsed.e);
+            return .{ .rsa = key };
         },
     }
 }
@@ -169,25 +266,41 @@ pub const VerifyError = ParseError || error{
 
 /// Checks `signature_blob` against `message` under `key`.
 ///
+/// `algorithm` is the one the negotiation chose, and the blob must name
+/// exactly it. A blob that names `ssh-rsa` is the SHA-1 signature, and it
+/// is refused.
+///
 /// `message` is the exchange hash `H`. RFC 4253 section 8 says the server
 /// signs `H` and nothing else, so a caller that passed anything else here
 /// would prove nothing.
 ///
 /// **This proves the peer holds the private key. It does not prove the key
 /// belongs to the host.** See the module comment, and see `Verifier`.
-pub fn verify(key: PublicKey, signature_blob: []const u8, message: []const u8) VerifyError!void {
+pub fn verify(
+    key: PublicKey,
+    algorithm: Algorithm,
+    signature_blob: []const u8,
+    message: []const u8,
+) VerifyError!void {
     var r: wire.Reader = .init(signature_blob);
     const declared = try r.string();
     const found = fromName(declared) orelse return error.HostKeyAlgorithmUnsupported;
-    if (found != key.algorithm()) return error.HostKeyAlgorithmMismatch;
+    if (found != algorithm) return error.HostKeyAlgorithmMismatch;
+    if (key.keyType() != keyTypeOf(algorithm)) return error.HostKeyAlgorithmMismatch;
 
     switch (key) {
-        .ssh_ed25519 => |public| {
+        .ed25519 => |public| {
             const bytes = try r.string();
             if (bytes.len != Ed25519.Signature.encoded_length) return error.HostKeyMalformed;
             if (!r.atEnd()) return error.HostKeyMalformed;
             const signature: Ed25519.Signature = .fromBytes(bytes[0..Ed25519.Signature.encoded_length].*);
             signature.verify(message, public) catch return error.HostKeySignatureInvalid;
+        },
+        .rsa => |*public| {
+            const bytes = try r.string();
+            if (!r.atEnd()) return error.HostKeyMalformed;
+            public.view().verify(rsaHash(algorithm), message, bytes) catch
+                return error.HostKeySignatureInvalid;
         },
     }
 }
@@ -247,6 +360,15 @@ pub const TrustError = error{
     /// them to write the key that is in front of them beside a record they
     /// already hold, which is what an attacker in the middle needs.
     HostKeyAlgorithmUnknown,
+    /// The verifier has a record of this host under another key type than
+    /// the one presented, and no record of this type.
+    ///
+    /// **It is not `HostKeyUnknown`.** OpenSSH also keeps it apart from a
+    /// new host: "keys of a different type are already known". A message
+    /// that told the user to add the key would write the key in front of
+    /// them beside a record they already hold, which is the downgrade an
+    /// attacker in the middle needs.
+    HostKeyOtherTypeKnown,
     /// The verifier refused for a reason of its own. A user that said no
     /// lands here.
     HostKeyRejected,
@@ -298,27 +420,33 @@ const openssh_fingerprint = "SHA256:BzhBXnUyS2UW9f+4rUVYltsPpuosxGA+oJO3dvUPSD0"
 
 test "a host key blob OpenSSH wrote reads, and its fingerprint matches" {
     const key = try parse(openssh_blob, .ssh_ed25519);
-    try testing.expectEqual(Algorithm.ssh_ed25519, key.algorithm());
+    try testing.expectEqual(KeyType.ed25519, key.keyType());
     try testing.expectEqualSlices(
         u8,
         openssh_blob[19..51],
-        &key.ssh_ed25519.toBytes(),
+        &key.ed25519.toBytes(),
     );
 
     var text: [max_fingerprint_bytes]u8 = undefined;
     try testing.expectEqualStrings(openssh_fingerprint, fingerprintText(&text, openssh_blob));
 }
 
-test "a blob that names another algorithm is refused by name" {
-    const rsa = "\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x01\x03";
-    try testing.expectError(error.HostKeyAlgorithmUnsupported, parse(rsa, .ssh_ed25519));
+test "a blob that names another key type is refused by name" {
+    const rsa_blob = "\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x01\x03";
+    try testing.expectError(error.HostKeyAlgorithmMismatch, parse(rsa_blob, .ssh_ed25519));
+    try testing.expectError(
+        error.HostKeyAlgorithmUnsupported,
+        parse("\x00\x00\x00\x03abc", .ssh_ed25519),
+    );
+    try testing.expectError(error.HostKeyAlgorithmMismatch, parse(openssh_blob, .rsa_sha2_512));
 
-    // A blob whose own name is one this build knows, but not the one the
-    // negotiation chose, is a mismatch rather than an unknown name. There
-    // is one supported name today, so this arm is reached by giving the
-    // parser a name it knows against an expectation it cannot meet.
     try testing.expectEqual(@as(?Algorithm, null), fromName("ssh-rsa"));
     try testing.expectEqual(Algorithm.ssh_ed25519, fromName("ssh-ed25519").?);
+    try testing.expectEqual(Algorithm.rsa_sha2_256, fromName("rsa-sha2-256").?);
+    try testing.expectEqual(KeyType.rsa, keyTypeFromName("ssh-rsa").?);
+    try testing.expectEqual(@as(?KeyType, null), keyTypeFromName("rsa-sha2-512"));
+    try testing.expectEqual(KeyType.rsa, keyTypeOf(.rsa_sha2_512));
+    try testing.expectEqualStrings("ssh-rsa", keyTypeName(.rsa));
 }
 
 test "a malformed host key blob is refused and never read past" {
@@ -358,14 +486,14 @@ test "the signature check passes for the right key and fails for every other" {
     const signature_blob = signature_writer.written();
 
     const key = try parse(blob, .ssh_ed25519);
-    try verify(key, signature_blob, exchange_hash);
+    try verify(key, .ssh_ed25519, signature_blob, exchange_hash);
 
     // **A different message is a different hash, and the check must
     // fail.** This is what stops a signature captured from one session
     // from proving anything about another.
     try testing.expectError(
         error.HostKeySignatureInvalid,
-        verify(key, signature_blob, "a thirty two byte exchange hash?"),
+        verify(key, .ssh_ed25519, signature_blob, "a thirty two byte exchange hash?"),
     );
 
     // A flipped bit anywhere in the signature fails too.
@@ -375,7 +503,7 @@ test "the signature check passes for the right key and fails for every other" {
         tampered[19 + i] ^= 0x01;
         try testing.expectError(
             error.HostKeySignatureInvalid,
-            verify(key, tampered[0..signature_blob.len], exchange_hash),
+            verify(key, .ssh_ed25519, tampered[0..signature_blob.len], exchange_hash),
         );
     }
 
@@ -390,7 +518,7 @@ test "the signature check passes for the right key and fails for every other" {
     const other_key = try parse(other_blob_writer.written(), .ssh_ed25519);
     try testing.expectError(
         error.HostKeySignatureInvalid,
-        verify(other_key, signature_blob, exchange_hash),
+        verify(other_key, .ssh_ed25519, signature_blob, exchange_hash),
     );
 }
 
@@ -404,14 +532,14 @@ test "a signature blob of the wrong shape is refused before any curve work" {
     try blob_writer.string(&pair.public_key.toBytes());
     const key = try parse(blob_writer.written(), .ssh_ed25519);
 
-    try testing.expectError(error.Truncated, verify(key, "", "x"));
+    try testing.expectError(error.Truncated, verify(key, .ssh_ed25519, "", "x"));
     try testing.expectError(
         error.HostKeyAlgorithmUnsupported,
-        verify(key, "\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x00", "x"),
+        verify(key, .ssh_ed25519, "\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x00", "x"),
     );
     try testing.expectError(
         error.HostKeyMalformed,
-        verify(key, "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x03abc", "x"),
+        verify(key, .ssh_ed25519, "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x03abc", "x"),
     );
 }
 
@@ -419,8 +547,6 @@ test "every algorithm this build refuses gives a reason a user can act on" {
     // **A refusal with no reason is what this table exists to prevent.**
     const refused = [_][]const u8{
         "ssh-rsa",
-        "rsa-sha2-256",
-        "rsa-sha2-512",
         "ssh-dss",
         "ecdsa-sha2-nistp256",
         "ecdsa-sha2-nistp384",
@@ -434,8 +560,10 @@ test "every algorithm this build refuses gives a reason a user can act on" {
     }
     // A name nobody has heard of needs no reason.
     try testing.expectEqual(@as(?[]const u8, null), refusalFor("made-up"));
-    // And the one algorithm this build supports is never in the table.
+    // And an algorithm this build supports is never in the table.
     try testing.expectEqual(@as(?[]const u8, null), refusalFor("ssh-ed25519"));
+    try testing.expectEqual(@as(?[]const u8, null), refusalFor("rsa-sha2-512"));
+    try testing.expectEqual(@as(?[]const u8, null), refusalFor("rsa-sha2-256"));
 }
 
 test "a Verifier is called with the peer, the key, and the blob" {
@@ -455,7 +583,7 @@ test "a Verifier is called with the peer, the key, and the blob" {
             self.host = peer.host;
             self.port = peer.port;
             self.blob_len = blob.len;
-            std.debug.assert(key.algorithm() == .ssh_ed25519);
+            std.debug.assert(key.keyType() == .ed25519);
             return self.answer;
         }
     };
@@ -470,7 +598,7 @@ test "a Verifier is called with the peer, the key, and the blob" {
     try testing.expectEqual(openssh_blob.len, record.blob_len);
 
     // **A verifier that says no ends the connection.** Every one of the
-    // five answers is a refusal, and none of them is a value the
+    // six answers is a refusal, and none of them is a value the
     // transport may carry on past.
     for ([_]TrustError{
         error.HostKeyUnknown,
@@ -478,6 +606,7 @@ test "a Verifier is called with the peer, the key, and the blob" {
         error.HostKeyRejected,
         error.HostKeyCheckFailed,
         error.HostKeyAlgorithmUnknown,
+        error.HostKeyOtherTypeKnown,
     }) |answer| {
         record.answer = answer;
         try testing.expectError(
@@ -485,4 +614,143 @@ test "a Verifier is called with the peer, the key, and the blob" {
             verifier.check(.{ .host = "example.test", .port = 22 }, key, openssh_blob),
         );
     }
+}
+
+const fixtures = @import("rsa_fixtures.zig");
+
+/// The `.pub` file of `ssh-keygen -t rsa -b 3072 -N ''`, base64 field only,
+/// and what `ssh-keygen -lf` printed for it.
+const openssh_rsa_base64 = "AAAAB3NzaC1yc2EAAAADAQABAAABgQDAFY4+EUwPSxIOBshd82XPpylMz0tKNto9EylP3z++RY/e1aTAYht2v8HfZe3tMxIgmtR3VYoW62y+7Y4hLN+CjjWEp0+2XqQCsZrZdfgraxAdTy6Yj/7vhEAz/sX1KDFIvArhFlxvHgmdNRtjlbKFe3S5jbqNo7a0zid3ZpfD5bYvzWbBiWW5z1JBZWz+pzbhEFPllMPDPbQvDCdle2cL1IMaNHpBjv9WmWNFoqRlxtIRJSdyt/7RrnQ+O0MO/68UtdkPhK+dHDlzDLoNeMfXBf+EWX99+xsrpqjIFukFKOoUe7it3J2MM+Loi5BCEglUDLmxrnGYziNkf6/grw8zFk+iixuxPegb4JSaWGkH2KEj6j5/a1CmbKnmEk/eo8vZAC+QA8+T0Hgb1eWMfxyEcLYOcQtK7xzbK2FGKM1vA+q4EjelPSnYvui3kQPqUCGgd5bip8YkhEjmcik1tj9BudlTNEXGhUm7av32g82pJgz15vhkwv2BINNy2qiDaRE=";
+const openssh_rsa_fingerprint = "SHA256:pMfEVePLfoI7nTrK7hfgnMg0dH0taVimP0bxm20NSuY";
+
+test "an RSA host key blob OpenSSH wrote reads under both rsa-sha2 algorithms" {
+    var blob_storage: [max_blob_bytes]u8 = undefined;
+    const decoder = std.base64.standard.Decoder;
+    const size = try decoder.calcSizeForSlice(openssh_rsa_base64);
+    const blob = blob_storage[0..size];
+    try decoder.decode(blob, openssh_rsa_base64);
+
+    for ([_]Algorithm{ .rsa_sha2_512, .rsa_sha2_256 }) |algorithm| {
+        const key = try parse(blob, algorithm);
+        try testing.expectEqual(KeyType.rsa, key.keyType());
+        try testing.expectEqual(@as(usize, 384), key.rsa.view().modulusBytes());
+        try testing.expectEqualSlices(u8, "\x01\x00\x01", key.rsa.view().e);
+    }
+
+    var text: [max_fingerprint_bytes]u8 = undefined;
+    try testing.expectEqualStrings(openssh_rsa_fingerprint, fingerprintText(&text, blob));
+}
+
+const RsaFixture = struct {
+    blob_storage: [max_blob_bytes]u8 = undefined,
+    blob_len: usize = 0,
+    sig_storage: [rsa.max_modulus_bytes]u8 = undefined,
+    sig_len: usize = 0,
+
+    fn load(bits: usize, hash: rsa.Hash) !RsaFixture {
+        var f: RsaFixture = .{};
+        for (fixtures.fixtures) |fx| {
+            if (fx.bits != bits) continue;
+            var n: [rsa.max_modulus_bytes]u8 = undefined;
+            var e: [4]u8 = undefined;
+            const n_len = (try std.fmt.hexToBytes(&n, fx.n)).len;
+            const e_len = (try std.fmt.hexToBytes(&e, fx.e)).len;
+            var w: wire.Writer = .init(&f.blob_storage);
+            try w.string("ssh-rsa");
+            try w.mpint(e[0..e_len]);
+            try w.mpint(n[0..n_len]);
+            f.blob_len = w.written().len;
+            const hex = if (hash == .sha512) fx.sha512 else fx.sha256;
+            f.sig_len = (try std.fmt.hexToBytes(&f.sig_storage, hex)).len;
+            return f;
+        }
+        return error.TestFixtureMissing;
+    }
+
+    fn blob(f: *const RsaFixture) []const u8 {
+        return f.blob_storage[0..f.blob_len];
+    }
+
+    /// A signature blob that carries `algorithm_text` as its name.
+    fn signatureBlob(f: *const RsaFixture, out: []u8, algorithm_text: []const u8) ![]const u8 {
+        var w: wire.Writer = .init(out);
+        try w.string(algorithm_text);
+        try w.string(f.sig_storage[0..f.sig_len]);
+        return w.written();
+    }
+};
+
+test "an RSA signature blob verifies under the algorithm it names" {
+    const cases = [_]struct { algorithm: Algorithm, hash: rsa.Hash }{
+        .{ .algorithm = .rsa_sha2_512, .hash = .sha512 },
+        .{ .algorithm = .rsa_sha2_256, .hash = .sha256 },
+    };
+    for (cases) |c| {
+        const f = try RsaFixture.load(2048, c.hash);
+        const key = try parse(f.blob(), c.algorithm);
+        var out: [max_signature_blob_bytes]u8 = undefined;
+        const signature_blob = try f.signatureBlob(&out, name(c.algorithm));
+        try verify(key, c.algorithm, signature_blob, fixtures.message);
+        try testing.expectError(
+            error.HostKeySignatureInvalid,
+            verify(key, c.algorithm, signature_blob, "another message"),
+        );
+    }
+}
+
+test "an RSA signature is refused when its name does not match the negotiation" {
+    const f = try RsaFixture.load(2048, .sha512);
+    const key = try parse(f.blob(), .rsa_sha2_512);
+    var out: [max_signature_blob_bytes]u8 = undefined;
+
+    // A genuine SHA-256 signature under its own name, with SHA-512 negotiated.
+    const f256 = try RsaFixture.load(2048, .sha256);
+    try testing.expectError(
+        error.HostKeyAlgorithmMismatch,
+        verify(key, .rsa_sha2_512, try f256.signatureBlob(&out, "rsa-sha2-256"), fixtures.message),
+    );
+    // The SHA-1 name is refused for itself.
+    try testing.expectError(
+        error.HostKeyAlgorithmUnsupported,
+        verify(key, .rsa_sha2_512, try f.signatureBlob(&out, "ssh-rsa"), fixtures.message),
+    );
+    // An RSA signature does not verify under an ed25519 key.
+    const ed_key = try parse(openssh_blob, .ssh_ed25519);
+    try testing.expectError(
+        error.HostKeyAlgorithmMismatch,
+        verify(ed_key, .rsa_sha2_512, try f.signatureBlob(&out, "rsa-sha2-512"), fixtures.message),
+    );
+    // An RSA blob does not read under the ed25519 algorithm.
+    try testing.expectError(
+        error.HostKeyAlgorithmMismatch,
+        parse(f.blob(), .ssh_ed25519),
+    );
+}
+
+test "an RSA host key under 1024 bits is refused" {
+    var n: [128]u8 = undefined;
+    const n_len = (try std.fmt.hexToBytes(&n, fixtures.fixtures[0].n)).len;
+    try testing.expectEqual(@as(usize, 128), n_len);
+    // Clear the top bit so the modulus has 1023 bits. It stays odd.
+    n[0] = 0x5a;
+
+    var storage: [256]u8 = undefined;
+    var w: wire.Writer = .init(&storage);
+    try w.string("ssh-rsa");
+    try w.mpint("\x01\x00\x01");
+    try w.mpint(&n);
+    try testing.expectError(
+        error.HostKeyRsaModulusTooSmall,
+        parse(w.written(), .rsa_sha2_512),
+    );
+}
+
+test "the largest ssh-rsa blob fits max_blob_bytes" {
+    var storage: [max_blob_bytes + 16]u8 = undefined;
+    var n: [rsa.max_modulus_bytes]u8 = @splat(0xff);
+    var w: wire.Writer = .init(&storage);
+    try w.string("ssh-rsa");
+    try w.mpint("\xff\xff\xff\xff");
+    try w.mpint(&n);
+    try testing.expectEqual(max_blob_bytes, w.written().len);
 }

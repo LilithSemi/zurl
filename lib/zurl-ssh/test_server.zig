@@ -45,6 +45,8 @@ const hostkey = @import("hostkey.zig");
 const kex = @import("kex.zig");
 const messages = @import("messages.zig");
 const packet = @import("packet.zig");
+const rsa = @import("rsa.zig");
+const rsa_fixtures = @import("rsa_fixtures.zig");
 const userauth = @import("userauth.zig");
 const version = @import("version.zig");
 const wire = @import("wire.zig");
@@ -62,6 +64,11 @@ pub const frame_bytes = 4 + 8192 + cipher.tag_bytes;
 /// The seed of the fixture's host key. A constant, so every run presents
 /// the same key and a test can pin its fingerprint.
 const host_key_seed: [Ed25519.KeyPair.seed_length]u8 = @splat(0x51);
+
+/// The size of the RSA fixture key the host presents, and the size of the
+/// one a `wrong_signing_key` run signs with instead.
+const host_key_bits = 2048;
+const wrong_rsa_bits = 1024;
 
 /// The seed of the key a `wrong_signing_key` run signs with.
 const impostor_seed: [Ed25519.KeyPair.seed_length]u8 = @splat(0x52);
@@ -96,6 +103,9 @@ pub const Script = struct {
     kex_names: []const u8 = algorithms.curve25519_sha256,
     /// The host key names to offer.
     host_key_names: []const u8 = "ssh-ed25519",
+    /// Present the 2048 bit RSA key of `rsa_fixtures` and sign with
+    /// `rsa-sha2-512`. Pair it with `host_key_names`.
+    rsa_host_key: bool = false,
     /// The cipher names to offer, in both directions.
     cipher_names: []const u8 = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com",
     /// The compression names to offer.
@@ -371,7 +381,7 @@ server: std.Io.net.Server,
 task: std.Io.Future(void),
 script: Script,
 host_key: Ed25519.KeyPair,
-host_key_blob_storage: [64]u8,
+host_key_blob_storage: [hostkey.max_blob_bytes]u8,
 host_key_blob_len: usize,
 
 reader: ?*std.Io.Reader,
@@ -464,8 +474,16 @@ pub fn start(s: *Server, script: Script) !void {
     s.script = script;
     s.host_key = try Ed25519.KeyPair.generateDeterministic(host_key_seed);
     var blob: wire.Writer = .init(&s.host_key_blob_storage);
-    try blob.string("ssh-ed25519");
-    try blob.string(&s.host_key.public_key.toBytes());
+    if (script.rsa_host_key) {
+        var key: RsaFixtureKey = undefined;
+        try key.load(host_key_bits);
+        try blob.string("ssh-rsa");
+        try blob.mpint(key.e[0..key.e_len]);
+        try blob.mpint(key.n[0..key.n_len]);
+    } else {
+        try blob.string("ssh-ed25519");
+        try blob.string(&s.host_key.public_key.toBytes());
+    }
     s.host_key_blob_len = blob.written().len;
 
     s.reader = null;
@@ -514,6 +532,39 @@ pub fn stop(s: *Server) void {
 /// The port the operating system assigned.
 pub fn port(s: *const Server) u16 {
     return s.server.socket.address.getPort();
+}
+
+/// The 2048 bit key of `rsa_fixtures`, decoded.
+const RsaFixtureKey = struct {
+    n: [rsa.max_modulus_bytes]u8,
+    n_len: usize,
+    e: [4]u8,
+    e_len: usize,
+    d: [rsa.max_modulus_bytes]u8,
+    d_len: usize,
+
+    fn load(k: *RsaFixtureKey, bits: usize) !void {
+        for (rsa_fixtures.fixtures) |f| {
+            if (f.bits != bits) continue;
+            k.n_len = (try std.fmt.hexToBytes(&k.n, f.n)).len;
+            k.e_len = (try std.fmt.hexToBytes(&k.e, f.e)).len;
+            k.d_len = (try std.fmt.hexToBytes(&k.d, f.d)).len;
+            return;
+        }
+        return error.FixtureRsaKeyMissing;
+    }
+};
+
+/// Signs `message` with the RSA fixture key of `bits` bits, SHA-512, into
+/// `out`.
+fn signRsa(bits: usize, message: []const u8, out: []u8) ![]u8 {
+    var key: RsaFixtureKey = undefined;
+    try key.load(bits);
+    const private: rsa.PrivateKey = .{
+        .public = .{ .n = key.n[0..key.n_len], .e = key.e[0..key.e_len] },
+        .d = key.d[0..key.d_len],
+    };
+    return private.sign(.sha512, message, out);
 }
 
 /// The host key blob this fixture presents.
@@ -822,21 +873,27 @@ fn runKexServer(s: *Server, received: ?[]const u8) !void {
         @splat(0x00)
     else
         exchange_hash;
-    const signing_key = if (s.script.wrong_signing_key)
-        try Ed25519.KeyPair.generateDeterministic(impostor_seed)
-    else
-        s.host_key;
-    const signature = try signing_key.sign(&signed, null);
-
-    var reply_storage: [512]u8 = undefined;
+    var reply_storage: [1024]u8 = undefined;
     var reply: wire.Writer = .init(&reply_storage);
     try reply.byte(@backingInt(messages.Id.kex_ecdh_reply));
     try reply.string(s.hostKeyBlob());
     try reply.string(&pair.public_key);
-    var signature_storage: [128]u8 = undefined;
+    var signature_storage: [512]u8 = undefined;
     var signature_writer: wire.Writer = .init(&signature_storage);
-    try signature_writer.string("ssh-ed25519");
-    try signature_writer.string(&signature.toBytes());
+    if (s.script.rsa_host_key) {
+        var signature: [rsa.max_modulus_bytes]u8 = undefined;
+        try signature_writer.string("rsa-sha2-512");
+        const bits: usize = if (s.script.wrong_signing_key) wrong_rsa_bits else host_key_bits;
+        try signature_writer.string(try signRsa(bits, &signed, &signature));
+    } else {
+        const signing_key = if (s.script.wrong_signing_key)
+            try Ed25519.KeyPair.generateDeterministic(impostor_seed)
+        else
+            s.host_key;
+        const signature = try signing_key.sign(&signed, null);
+        try signature_writer.string("ssh-ed25519");
+        try signature_writer.string(&signature.toBytes());
+    }
     try reply.string(signature_writer.written());
     try s.sendPacket(reply.written());
 
@@ -1092,7 +1149,7 @@ fn checkSignature(
     // The user's public key has the same wire form as a host key, so the
     // host key reader is what reads it.
     const key = hostkey.parse(blob, .ssh_ed25519) catch return false;
-    hostkey.verify(key, signature_blob, w.written()) catch return false;
+    hostkey.verify(key, .ssh_ed25519, signature_blob, w.written()) catch return false;
     return true;
 }
 

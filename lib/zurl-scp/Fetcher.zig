@@ -800,7 +800,17 @@ fn reportClient(
             url.host,
             " is in ",
             file_name,
-            " under a key type zurl cannot verify. zurl verifies ssh-ed25519 keys only, and the key this server presented is not the one on record. do not run `ssh-keyscan`: it would add this key beside the record. check the key with `ssh` first, or pin it with --hostpubsha256",
+            " under a key type zurl cannot verify. zurl verifies ssh-ed25519 and ssh-rsa keys only, and the key this server presented is not the one on record. do not run `ssh-keyscan`: it would add this key beside the record. check the key with `ssh` first, or pin it with --hostpubsha256",
+        }),
+        // **The host is on record under another key type.** Saying the host
+        // was unknown would send the user to `ssh-keyscan`, which would
+        // write this key beside the record they already have.
+        error.HostKeyOtherTypeKnown => return fail(d, error.PeerFailedVerification, &.{
+            "the host key of ",
+            url.host,
+            " is in ",
+            file_name,
+            " under a different key type than the one this server presented. do not run `ssh-keyscan`: it would add this key beside the record. check the key with `ssh` first, or pin it with --hostpubsha256",
         }),
         error.HostKeyChanged => return fail(d, error.PeerFailedVerification, &.{
             "the host key of ",

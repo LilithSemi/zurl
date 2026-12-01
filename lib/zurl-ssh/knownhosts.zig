@@ -68,12 +68,13 @@
 //! | one line | `max_line_bytes`, 8192 | a line with no bound is the same problem one level down |
 //! | patterns on one line | `max_patterns`, 64 | each one is a match to run |
 //! | `*` in one pattern | `max_wildcards`, 16 | the matcher backtracks, and a pattern of nothing but `*` is what makes that expensive |
-//! | a base64 key blob | `max_key_bytes`, 1024 | the same bound `Transport` puts on a host key |
+//! | a base64 key blob | `max_key_bytes`, `hostkey.max_blob_bytes` | the same bound `Transport` puts on a host key |
 //! | a salt or a hash | `Hmac.mac_length` exactly | a hashed entry with any other length is not one |
 
 const std = @import("std");
 
 const hostkey = @import("hostkey.zig");
+const wire = @import("wire.zig");
 
 const Hmac = std.crypto.auth.hmac.HmacSha1;
 const Md5 = std.crypto.hash.Md5;
@@ -92,7 +93,7 @@ pub const max_patterns: usize = 64;
 pub const max_wildcards: usize = 16;
 
 /// The largest key blob this build decodes out of a line.
-pub const max_key_bytes: usize = 1024;
+pub const max_key_bytes: usize = hostkey.max_blob_bytes;
 
 /// The largest text `--hostpubmd5` or `--hostpubsha256` may carry.
 pub const max_pin_bytes: usize = 128;
@@ -122,6 +123,10 @@ pub const Outcome = enum {
     /// A line named this host, but no line carried a key of an algorithm
     /// this build can verify. The host is known and this key is not.
     algorithm_unknown,
+    /// A line named this host with a key this build can verify, and every
+    /// such line has a key type other than the presented one. Nothing
+    /// carried this key and no line holds another key of its type.
+    other_type_known,
     /// No line named this host at all.
     unknown,
 };
@@ -419,6 +424,7 @@ pub const Checker = struct {
             // and a caller that reported it as "no record" would send the
             // user to `ssh-keyscan`. See `hostkey.HostKeyAlgorithmUnknown`.
             .algorithm_unknown => error.HostKeyAlgorithmUnknown,
+            .other_type_known => error.HostKeyOtherTypeKnown,
             .unknown => error.HostKeyUnknown,
         };
     }
@@ -479,9 +485,10 @@ fn stronger(a: Outcome, b: Outcome) Outcome {
             return switch (outcome) {
                 .unknown => 0,
                 .algorithm_unknown => 1,
-                .changed => 2,
-                .match => 3,
-                .revoked => 4,
+                .other_type_known => 2,
+                .changed => 3,
+                .match => 4,
+                .revoked => 5,
             };
         }
     };
@@ -534,10 +541,10 @@ fn readLine(line: []const u8, name: []const u8, blob: []const u8, counters: *Cou
 
     // The host is named. Now the key, and an algorithm this build cannot
     // verify says nothing about the key it was shown.
-    if (hostkey.fromName(algorithm_text) == null) {
+    const line_type = hostkey.keyTypeFromName(algorithm_text) orelse {
         counters.other_algorithm += 1;
         return .algorithm_unknown;
-    }
+    };
 
     var key_storage: [max_key_bytes]u8 = undefined;
     const decoder = std.base64.standard.Decoder;
@@ -561,7 +568,16 @@ fn readLine(line: []const u8, name: []const u8, blob: []const u8, counters: *Cou
         return null;
     }
     if (equalConstantTime(key_storage[0..size], blob)) return .match;
+    // The host is on record under another key type.
+    if (line_type != blobKeyType(blob)) return .other_type_known;
     return .changed;
+}
+
+/// The key type a blob names, or null.
+fn blobKeyType(blob: []const u8) ?hostkey.KeyType {
+    var r: wire.Reader = .init(blob);
+    const declared = r.string() catch return null;
+    return hostkey.keyTypeFromName(declared);
 }
 
 /// Whether the host field of a line names `name`.
@@ -1139,7 +1155,7 @@ test "a comment, a blank line, and a line with too few fields are skipped and co
 }
 
 test "a key algorithm this build cannot verify names the host and not the key" {
-    const text = "example.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQ==";
+    const text = "example.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY=";
     var counters: Counters = .{};
     try testing.expectEqual(Outcome.algorithm_unknown, search(
         text,
@@ -1460,4 +1476,67 @@ test "a home that ends in a separator gets no second one" {
         error.KnownHostsPathTooLong,
         buildDefaultPath(&tiny, "/home/u"),
     );
+}
+
+/// The key from `ssh-keygen -t rsa -b 3072 -N ''`, as its `.pub` file wrote
+/// it.
+const rsa_blob_base64 = "AAAAB3NzaC1yc2EAAAADAQABAAABgQDAFY4+EUwPSxIOBshd82XPpylMz0tKNto9EylP3z++RY/e1aTAYht2v8HfZe3tMxIgmtR3VYoW62y+7Y4hLN+CjjWEp0+2XqQCsZrZdfgraxAdTy6Yj/7vhEAz/sX1KDFIvArhFlxvHgmdNRtjlbKFe3S5jbqNo7a0zid3ZpfD5bYvzWbBiWW5z1JBZWz+pzbhEFPllMPDPbQvDCdle2cL1IMaNHpBjv9WmWNFoqRlxtIRJSdyt/7RrnQ+O0MO/68UtdkPhK+dHDlzDLoNeMfXBf+EWX99+xsrpqjIFukFKOoUe7it3J2MM+Loi5BCEglUDLmxrnGYziNkf6/grw8zFk+iixuxPegb4JSaWGkH2KEj6j5/a1CmbKnmEk/eo8vZAC+QA8+T0Hgb1eWMfxyEcLYOcQtK7xzbK2FGKM1vA+q4EjelPSnYvui3kQPqUCGgd5bip8YkhEjmcik1tj9BudlTNEXGhUm7av32g82pJgz15vhkwv2BINNy2qiDaRE=";
+
+const rsa_line = "[127.0.0.1]:2222 ssh-rsa " ++ rsa_blob_base64;
+const rsa_peer: hostkey.Peer = .{ .host = "127.0.0.1", .port = 2222 };
+
+fn rsaBlob(out: *[max_key_bytes]u8) ![]u8 {
+    const decoder = std.base64.standard.Decoder;
+    const size = try decoder.calcSizeForSlice(rsa_blob_base64);
+    try decoder.decode(out[0..size], rsa_blob_base64);
+    return out[0..size];
+}
+
+test "an ssh-rsa line matches an RSA key, also beside an ed25519 line" {
+    var storage: [max_key_bytes]u8 = undefined;
+    const blob = try rsaBlob(&storage);
+    var counters: Counters = .{};
+    try testing.expectEqual(Outcome.match, search(rsa_line, rsa_peer, blob, &counters));
+    try testing.expectEqual(Outcome.match, search(
+        sample_plain_line ++ "\n" ++ rsa_line,
+        rsa_peer,
+        blob,
+        &counters,
+    ));
+}
+
+test "an ed25519 line with an RSA key presented is another type on record" {
+    var storage: [max_key_bytes]u8 = undefined;
+    const blob = try rsaBlob(&storage);
+    var counters: Counters = .{};
+    try testing.expectEqual(Outcome.other_type_known, search(sample_plain_line, rsa_peer, blob, &counters));
+
+    var checker: Checker = .{ .policy = .{ .known_hosts = sample_plain_line } };
+    const key = try hostkey.parse(blob, .rsa_sha2_512);
+    try testing.expectError(error.HostKeyOtherTypeKnown, checker.check(rsa_peer, key, blob));
+
+    // A line of a type this build cannot verify beside it changes nothing.
+    const mixed = "[127.0.0.1]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY=\n" ++
+        sample_plain_line;
+    try testing.expectEqual(Outcome.other_type_known, search(mixed, rsa_peer, blob, &counters));
+
+    // A host with no line at all is still unknown.
+    try testing.expectEqual(Outcome.unknown, search(sample_plain_line, .{ .host = "other.test", .port = 22 }, blob, &counters));
+}
+
+test "an RSA line with another RSA key is a change, and a revoked RSA key is rejected" {
+    var storage: [max_key_bytes]u8 = undefined;
+    const blob = try rsaBlob(&storage);
+    var other: [max_key_bytes]u8 = undefined;
+    @memcpy(other[0..blob.len], blob);
+    other[blob.len - 1] ^= 0x02;
+    var counters: Counters = .{};
+    try testing.expectEqual(Outcome.changed, search(rsa_line, rsa_peer, other[0..blob.len], &counters));
+
+    const key = try hostkey.parse(blob, .rsa_sha2_512);
+    var changed: Checker = .{ .policy = .{ .known_hosts = rsa_line } };
+    try testing.expectError(error.HostKeyChanged, changed.check(rsa_peer, try hostkey.parse(other[0..blob.len], .rsa_sha2_512), other[0..blob.len]));
+
+    var revoked: Checker = .{ .policy = .{ .known_hosts = "@revoked " ++ rsa_line } };
+    try testing.expectError(error.HostKeyRejected, revoked.check(rsa_peer, key, blob));
 }

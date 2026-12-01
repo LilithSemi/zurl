@@ -6,7 +6,7 @@
 //! | category | offered |
 //! | --- | --- |
 //! | key exchange | `curve25519-sha256`, `curve25519-sha256@libssh.org` |
-//! | host key | `ssh-ed25519` |
+//! | host key | `ssh-ed25519`, `rsa-sha2-512`, `rsa-sha2-256` |
 //! | cipher | `aes256-gcm@openssh.com`, `chacha20-poly1305@openssh.com` |
 //! | MAC | nothing |
 //! | compression | `none` |
@@ -102,7 +102,7 @@ pub const offered_kex = [_][]const u8{
 };
 
 /// The host key names this build can verify, in preference order.
-pub const offered_host_key = [_][]const u8{"ssh-ed25519"};
+pub const offered_host_key = [_][]const u8{ "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256" };
 
 /// The ciphers this build can run, in preference order.
 ///
@@ -461,7 +461,7 @@ test "each category that has nothing in common is refused by its own name" {
         );
     }
     {
-        const payload = try writeServerKexinit(&storage, .{ .host_key = "ssh-rsa,rsa-sha2-512" });
+        const payload = try writeServerKexinit(&storage, .{ .host_key = "ssh-rsa,ssh-dss" });
         try testing.expectError(
             error.NoCommonHostKeyAlgorithm,
             negotiate(try parseKexinit(payload)),
@@ -477,16 +477,16 @@ test "each category that has nothing in common is refused by its own name" {
     }
 }
 
-test "a server that offers RSA host keys gets an answer that names RSA" {
+test "a server that offers only the SHA-1 RSA signature gets an answer that names RSA" {
     var storage: [512]u8 = undefined;
     const payload = try writeServerKexinit(&storage, .{
-        .host_key = "rsa-sha2-512,rsa-sha2-256,ssh-rsa",
+        .host_key = "ssh-rsa,ssh-dss",
     });
     const parsed = try parseKexinit(payload);
     try testing.expectError(error.NoCommonHostKeyAlgorithm, negotiate(parsed));
 
     const refusal = hostKeyRefusal(parsed.host_key) orelse return error.TestExpectedRefusal;
-    try testing.expectEqualStrings("rsa-sha2-512", refusal.algorithm);
+    try testing.expectEqualStrings("ssh-rsa", refusal.algorithm);
     try testing.expect(std.mem.indexOf(u8, refusal.reason, "RSA") != null);
 
     // A server that offers an algorithm nobody names gets no reason, and
@@ -554,4 +554,15 @@ test "kexinit_bytes is what writeKexinit needs, and one byte less is not enough"
 
     var short: [kexinit_bytes - 1]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, writeKexinit(&short, @splat(0)));
+}
+
+test "an RSA host key is chosen when the server offers no ed25519" {
+    var storage: [512]u8 = undefined;
+    const payload = try writeServerKexinit(&storage, .{ .host_key = "rsa-sha2-256,rsa-sha2-512" });
+    const choice = try negotiate(try parseKexinit(payload));
+    try testing.expectEqual(hostkey.Algorithm.rsa_sha2_512, choice.host_key);
+
+    const both = try writeServerKexinit(&storage, .{ .host_key = "rsa-sha2-512,ssh-ed25519" });
+    const chosen = try negotiate(try parseKexinit(both));
+    try testing.expectEqual(hostkey.Algorithm.ssh_ed25519, chosen.host_key);
 }

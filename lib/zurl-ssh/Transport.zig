@@ -33,7 +33,7 @@
 //! | bytes before the identification | `version.max_preamble_bytes`, 8192 |
 //! | one packet | `Options.max_packet_bytes`, 256 KiB |
 //! | the server `KEXINIT` | `max_server_kexinit_bytes`, 8192 |
-//! | the host key blob | `max_host_key_bytes`, 1024 |
+//! | the host key blob | `max_host_key_bytes`, `hostkey.max_blob_bytes` |
 //! | idle packets in a row | `max_idle_run` |
 //! | payloads held across a rekey | `Options.max_packet_bytes` |
 //! | a wait with no byte arriving | `Options.stall` |
@@ -95,11 +95,20 @@ const X25519 = std.crypto.dh.X25519;
 /// is built, so the bound is on a buffer this value owns.
 pub const max_server_kexinit_bytes = 8192;
 
-/// The bound on a host key blob.
+/// The bound on a host key blob, which is the largest `ssh-rsa` blob this
+/// build reads.
 ///
-/// An `ssh-ed25519` blob is 51 bytes. The bound is generous so that a
-/// server which one day offers a larger key still gets a named refusal.
-pub const max_host_key_bytes = 1024;
+/// An `ssh-ed25519` blob is 51 bytes. A server that sends a larger key
+/// still gets a named refusal.
+pub const max_host_key_bytes = hostkey.max_blob_bytes;
+
+comptime {
+    // The key exchange reply holds a host key blob, a public value and a
+    // signature blob. The default packet bound must hold the largest of each.
+    const reply_bytes = 1 + 4 + max_host_key_bytes + 4 + kex.public_bytes +
+        4 + hostkey.max_signature_blob_bytes;
+    std.debug.assert(reply_bytes <= packet.max_packet_bytes);
+}
 
 /// How many bytes one backlog entry costs past the payload it holds.
 ///
@@ -753,7 +762,7 @@ fn runKex(t: *Transport, received: ?[]const u8) KexError!void {
     });
 
     const key = try hostkey.parse(reply.host_key_blob, choice.host_key);
-    try hostkey.verify(key, reply.signature_blob, &exchange_hash);
+    try hostkey.verify(key, choice.host_key, reply.signature_blob, &exchange_hash);
 
     // **The signature proves the peer holds the key. This asks whether
     // the key belongs to the host.** See `zurl_ssh.hostkey`.

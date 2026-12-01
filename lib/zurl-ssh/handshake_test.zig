@@ -217,11 +217,37 @@ test "a verifier that refuses the host key ends the handshake before any key is 
     try testing.expect(f.transport.hostKeyBlob() != null);
 }
 
-test "a server that offers only RSA host keys is refused by name" {
-    var f = try Fixture.start(.{ .host_key_names = "ssh-rsa,rsa-sha2-512" }, .{});
+test "a server that offers only the SHA-1 RSA signature is refused by name" {
+    var f = try Fixture.start(.{ .host_key_names = "ssh-rsa,ssh-dss" }, .{});
     defer f.stop();
 
     try testing.expectError(error.NoCommonHostKeyAlgorithm, f.transport.handshake());
+}
+
+test "a handshake completes with an RSA host key" {
+    var f = try Fixture.start(
+        .{ .rsa_host_key = true, .host_key_names = "rsa-sha2-512", .echo_count = 1 },
+        .{},
+    );
+    defer f.stop();
+
+    try f.transport.handshake();
+    const choice = f.transport.negotiated() orelse return error.TestExpectedChoice;
+    try testing.expectEqual(hostkey.Algorithm.rsa_sha2_512, choice.host_key);
+    try testing.expectEqualSlices(u8, f.server.hostKeyBlob(), f.transport.hostKeyBlob().?);
+
+    try f.transport.send("\x50hello over ssh");
+    try testing.expectEqualStrings("\x50hello over ssh", try f.transport.receive());
+}
+
+test "an RSA host key signed with a forged hash is refused" {
+    var f = try Fixture.start(
+        .{ .rsa_host_key = true, .host_key_names = "rsa-sha2-512", .forge_signature = true },
+        .{},
+    );
+    defer f.stop();
+
+    try testing.expectError(error.HostKeySignatureInvalid, f.transport.handshake());
 }
 
 test "a server with no cipher in common is refused" {
@@ -615,4 +641,14 @@ test "a peer under the rate --speed-limit named is refused by that name" {
 
     try f.transport.handshake();
     try testing.expectError(error.TransferTooSlow, f.transport.receive());
+}
+
+test "an RSA host key with a signature from another RSA key is refused" {
+    var f = try Fixture.start(
+        .{ .rsa_host_key = true, .host_key_names = "rsa-sha2-512", .wrong_signing_key = true },
+        .{},
+    );
+    defer f.stop();
+
+    try testing.expectError(error.HostKeySignatureInvalid, f.transport.handshake());
 }
