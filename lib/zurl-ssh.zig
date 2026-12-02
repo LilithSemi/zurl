@@ -88,6 +88,9 @@ pub const hostkey = @import("zurl-ssh/hostkey.zig");
 /// RSASSA-PKCS1-v1_5 sign and verify with SHA-256 and SHA-512, RFC 8332.
 pub const rsa = @import("zurl-ssh/rsa.zig");
 
+/// ECDSA over NIST P-521 with SHA-512, RFC 6979.
+pub const p521 = @import("zurl-ssh/p521.zig");
+
 /// RFC 4252 over one `Transport`: the service request, the methods, and
 /// the banner.
 pub const Authenticator = @import("zurl-ssh/Authenticator.zig");
@@ -149,6 +152,7 @@ test {
     _ = kex;
     _ = hostkey;
     _ = rsa;
+    _ = p521;
     _ = Authenticator;
     _ = userauth;
     _ = privatekey;
