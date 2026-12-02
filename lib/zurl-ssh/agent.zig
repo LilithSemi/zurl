@@ -27,9 +27,10 @@
 //! nothing in this file asserts on what an answer holds. A malformed
 //! answer is a named refusal.
 //!
-//! **RSA is not a limit on this path.** The agent signs, so an RSA key in
-//! the agent works with the `rsa-sha2` flags, and the filter here names
-//! `ssh-rsa` and `ssh-ed25519` keys.
+//! **RSA and ECDSA are not limits on this path.** The agent signs, so an RSA
+//! key in the agent works with the `rsa-sha2` flags, and an ECDSA key works
+//! with no flag. The filter here names `ssh-rsa`, `ssh-ed25519` and
+//! `ecdsa-sha2-nistp*` keys.
 
 const std = @import("std");
 
@@ -82,11 +83,12 @@ pub const Id = enum(u8) {
 ///
 /// **This build sends `none`.** Both named flags are valid for `ssh-rsa`
 /// keys only, and section 4.5.1 says so, so a flag on an `ssh-ed25519`
-/// request asks the agent for something that does not exist. Section 5.3
+/// or ECDSA request asks the agent for something that does not exist. Section 5.3
 /// also reserves the value 1 for historical implementations, and nothing
 /// here sends it.
 pub const Flags = struct {
-    /// No flag at all, which is what an `ssh-ed25519` request carries.
+    /// No flag at all, which is what an `ssh-ed25519` or ECDSA request
+    /// carries.
     pub const none: u32 = 0;
     /// Ask an `ssh-rsa` key for an `rsa-sha2-256` signature.
     pub const rsa_sha2_256: u32 = 2;
@@ -269,14 +271,13 @@ pub const Identity = struct {
     /// The type of this key, or null when this build cannot sign with it.
     pub fn keyType(identity: Identity) ?hostkey.KeyType {
         const name = identity.algorithm() orelse return null;
-        const found = hostkey.keyTypeFromName(name) orelse return null;
-        if (hostkey.curveOf(found) != null) return null;
-        return found;
+        return hostkey.keyTypeFromName(name);
     }
 
     /// Whether this build can sign with a key of this type.
     ///
-    /// True for `ssh-ed25519` and `ssh-rsa`.
+    /// True for `ssh-ed25519`, `ssh-rsa` and the three `ecdsa-sha2-nistp*`
+    /// types.
     pub fn usable(identity: Identity) bool {
         return identity.keyType() != null;
     }
@@ -305,7 +306,7 @@ pub const Iterator = struct {
     /// The first identity this build can sign with.
     ///
     /// **A key of another type is walked past and never refused.** An
-    /// agent commonly holds an ECDSA key beside an `ssh-ed25519` one, and a
+    /// agent commonly holds a DSA key beside an `ssh-ed25519` one, and a
     /// client that stopped at the first name it did not know would fail
     /// for a user whose agent is set up correctly. A blob that does not
     /// parse is walked past for the same reason: this build was never
@@ -407,10 +408,28 @@ fn ed25519Blob(out: []u8, filler: u8) ![]u8 {
 
 /// The blob of a key type this build cannot sign with, short enough for a
 /// test.
-fn ecdsaBlob(out: []u8) ![]u8 {
+fn dssBlob(out: []u8) ![]u8 {
     var w: wire.Writer = .init(out);
-    try w.string("ecdsa-sha2-nistp256");
+    try w.string("ssh-dss");
+    try w.mpint(&.{ 0x01, 0x02 });
+    return w.written();
+}
+
+/// The blob of a security key, which this build cannot sign with.
+fn skBlob(out: []u8) ![]u8 {
+    var w: wire.Writer = .init(out);
+    try w.string("sk-ecdsa-sha2-nistp256@openssh.com");
     try w.string("nistp256");
+    try w.string("point");
+    try w.string("ssh:");
+    return w.written();
+}
+
+/// The blob of an ECDSA public key, short enough for a test.
+fn ecdsaBlob(out: []u8, name: []const u8) ![]u8 {
+    var w: wire.Writer = .init(out);
+    try w.string(name);
+    try w.string(name["ecdsa-sha2-".len..]);
     try w.string("point");
     return w.written();
 }
@@ -487,17 +506,17 @@ test "a key blob or a payload past its bound is refused and nothing is built" {
     );
 }
 
-test "an answer holding an ECDSA key and an ed25519 key gives back the ed25519 one" {
+test "an answer holding a DSA key and an ed25519 key gives back the ed25519 one" {
     // **The whole reason the filter exists.** A person whose agent holds
-    // an ECDSA key beside an `ssh-ed25519` one still logs in, and a client
+    // a DSA key beside an `ssh-ed25519` one still logs in, and a client
     // that refused at the first name it did not know would not.
-    var rsa_storage: [64]u8 = undefined;
-    const rsa = try ecdsaBlob(&rsa_storage);
+    var dss_storage: [128]u8 = undefined;
+    const dss = try dssBlob(&dss_storage);
     var ed_storage: [64]u8 = undefined;
     const ed = try ed25519Blob(&ed_storage, 0x22);
 
     var answer_storage: [256]u8 = undefined;
-    const answer = try identitiesAnswer(&answer_storage, &.{ rsa, ed });
+    const answer = try identitiesAnswer(&answer_storage, &.{ dss, ed });
 
     var it = try parseIdentitiesAnswer(answer);
     const chosen = try it.firstUsable();
@@ -507,11 +526,11 @@ test "an answer holding an ECDSA key and an ed25519 key gives back the ed25519 o
 }
 
 test "an answer holding no usable key is a named refusal and not an empty success" {
-    var rsa_storage: [64]u8 = undefined;
-    const rsa = try ecdsaBlob(&rsa_storage);
+    var sk_storage: [128]u8 = undefined;
+    const sk = try skBlob(&sk_storage);
 
     var answer_storage: [256]u8 = undefined;
-    const answer = try identitiesAnswer(&answer_storage, &.{rsa});
+    const answer = try identitiesAnswer(&answer_storage, &.{sk});
     var it = try parseIdentitiesAnswer(answer);
     try testing.expectError(error.NoUsableIdentity, it.firstUsable());
 
@@ -640,15 +659,27 @@ test "the socket variable is named here and read nowhere in this package" {
     try testing.expectEqualStrings("SSH_AUTH_SOCK", auth_socket_variable);
 }
 
-test "an ssh-rsa key and an ssh-ed25519 key are both usable" {
+test "rsa, ed25519 and ecdsa keys are usable and dsa and sk keys are not" {
     var rsa_storage: [64]u8 = undefined;
     var ed_storage: [64]u8 = undefined;
-    var other_storage: [64]u8 = undefined;
+    var dss_storage: [64]u8 = undefined;
+    var sk_storage: [96]u8 = undefined;
     const rsa: Identity = .{ .key_blob = try rsaBlob(&rsa_storage), .comment = "" };
     const ed: Identity = .{ .key_blob = try ed25519Blob(&ed_storage, 0x44), .comment = "" };
-    const other: Identity = .{ .key_blob = try ecdsaBlob(&other_storage), .comment = "" };
+    const dss: Identity = .{ .key_blob = try dssBlob(&dss_storage), .comment = "" };
+    const sk: Identity = .{ .key_blob = try skBlob(&sk_storage), .comment = "" };
     try testing.expectEqual(@as(?hostkey.KeyType, .rsa), rsa.keyType());
     try testing.expect(rsa.usable());
     try testing.expect(ed.usable());
-    try testing.expect(!other.usable());
+    try testing.expect(!dss.usable());
+    try testing.expect(!sk.usable());
+
+    const names = [_][]const u8{ "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521" };
+    const types = [_]hostkey.KeyType{ .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 };
+    for (names, types) |name, key_type| {
+        var storage: [96]u8 = undefined;
+        const id: Identity = .{ .key_blob = try ecdsaBlob(&storage, name), .comment = "" };
+        try testing.expectEqual(@as(?hostkey.KeyType, key_type), id.keyType());
+        try testing.expect(id.usable());
+    }
 }

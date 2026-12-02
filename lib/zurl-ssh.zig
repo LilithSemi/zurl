@@ -27,8 +27,8 @@
 //! and signed with by `zurl_ssh.privatekey`, in the `openssh-key-v1` form
 //! and in the unencrypted PKCS#1 and SEC1 PEM forms.
 //!
-//! `AgentClient` asks an agent for the signature. It offers Ed25519 and
-//! RSA keys.
+//! `AgentClient` asks an agent for the signature. It offers Ed25519, RSA and
+//! ECDSA keys.
 //!
 //! **Host key trust is the caller's decision and there is no way to skip
 //! it.** Verifying the server's signature over the exchange hash proves

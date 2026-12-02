@@ -133,7 +133,7 @@ pub const Counters = struct {
     ///
     /// **A key of another type is not a fault**, and this counter is what
     /// keeps that from being silent. A login that failed with an agent
-    /// full of ECDSA keys reads here.
+    /// full of security keys reads here.
     identities_skipped: u64 = 0,
     /// How many usable keys came after the first `max_identities_held`
     /// and were dropped.
@@ -262,7 +262,7 @@ pub fn signers(c: *AgentClient) []const Signer {
 /// that this build can sign with.
 ///
 /// **A key of another type is walked past and never refused.** An agent
-/// commonly holds an ECDSA key beside an `ssh-ed25519` one, and a client
+/// commonly holds a DSA key beside an `ssh-ed25519` one, and a client
 /// that stopped at the first name it did not know would fail for a user
 /// whose agent is set up correctly. `Counters.identities_skipped` counts
 /// what was walked past, so the recovery is not silent.
@@ -335,6 +335,8 @@ fn listIdentitiesFallible(c: *AgentClient) Error!usize {
 /// An `ssh-ed25519` key takes `zurl_ssh.agent.Flags.none`. An RSA key
 /// takes the flag of draft-miller-ssh-agent-04 section 4.5.1 that agrees
 /// with `algorithm`, and the blob that comes back must name `algorithm`.
+/// An ECDSA key takes `zurl_ssh.agent.Flags.none`, and its answer must name
+/// `algorithm`.
 fn sign(
     c: *AgentClient,
     held: *const Held,

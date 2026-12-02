@@ -26,6 +26,7 @@ const Authenticator = @import("Authenticator.zig");
 const Client = @import("Client.zig");
 const Transport = @import("Transport.zig");
 const agent = @import("agent.zig");
+const ecdsa_key_fixtures = @import("ecdsa_key_fixtures.zig");
 const hostkey = @import("hostkey.zig");
 const privatekey = @import("privatekey.zig");
 const signer_seam = @import("signer.zig");
@@ -63,6 +64,8 @@ const Script = struct {
     /// Whether to list a key of a type this build cannot use, in front of
     /// everything else.
     list_unusable: bool = false,
+    /// Whether to list a P-384 key after the `ssh-ed25519` ones.
+    list_p384: bool = false,
     /// Answer `SSH_AGENT_FAILURE` to the identities request.
     refuse_identities: bool = false,
     /// Answer `SSH_AGENT_FAILURE` to the sign request.
@@ -94,6 +97,7 @@ const FakeAgent = struct {
     task: std.Io.Future(void),
     script: Script,
     rsa_key: privatekey.PrivateKey,
+    p384_key: privatekey.PrivateKey,
     ed_keys: [max_ed_keys]Ed25519.KeyPair,
     ed_blob_storage: [max_ed_keys][64]u8,
     ed_blob_len: usize,
@@ -125,6 +129,8 @@ const FakeAgent = struct {
         a.script = script;
         try privatekey.parse(&a.rsa_key, testing.allocator, privatekey.test_rsa_key, null);
         errdefer a.rsa_key.deinit();
+        try privatekey.parse(&a.p384_key, testing.allocator, ecdsa_key_fixtures.plain_384, null);
+        errdefer a.p384_key.deinit();
         for (&a.ed_keys, &a.ed_blob_storage, 0..) |*key, *storage, i| {
             const seed: [Ed25519.KeyPair.seed_length]u8 = @splat(agent_key_seed_byte + @as(u8, @intCast(i)));
             key.* = try Ed25519.KeyPair.generateDeterministic(seed);
@@ -149,6 +155,7 @@ const FakeAgent = struct {
     fn stop(a: *FakeAgent) void {
         a.task.cancel(testing.io);
         a.server.deinit(testing.io);
+        a.p384_key.deinit();
         a.rsa_key.deinit();
     }
 
@@ -167,6 +174,10 @@ const FakeAgent = struct {
 
     fn rsaBlob(a: *const FakeAgent) []const u8 {
         return a.rsa_key.publicBlob();
+    }
+
+    fn p384Blob(a: *const FakeAgent) []const u8 {
+        return a.p384_key.publicBlob();
     }
 
     /// The bytes the client asked to have signed, byte for byte.
@@ -243,6 +254,7 @@ const FakeAgent = struct {
         var count: usize = ed_count;
         if (a.script.list_rsa_first) count += 1;
         if (a.script.list_unusable) count += 1;
+        if (a.script.list_p384) count += 1;
         if (a.script.list_oversize) count += 1;
         if (a.script.claim_extra_key) count += 1;
         try w.uint32(@intCast(count));
@@ -258,11 +270,12 @@ const FakeAgent = struct {
         }
 
         if (a.script.list_unusable) {
-            var other_storage: [64]u8 = undefined;
+            var other_storage: [128]u8 = undefined;
             var other: wire.Writer = .init(&other_storage);
-            try other.string("ecdsa-sha2-nistp256");
+            try other.string("sk-ecdsa-sha2-nistp256@openssh.com");
             try other.string("nistp256");
             try other.string("point");
+            try other.string("ssh:");
             try w.string(other.written());
             try w.string("a key type the client must walk past");
         }
@@ -273,6 +286,10 @@ const FakeAgent = struct {
         for (0..ed_count) |i| {
             try w.string(a.edBlob(i));
             try w.string("the key the agent signs with");
+        }
+        if (a.script.list_p384) {
+            try w.string(a.p384Blob());
+            try w.string("a P-384 key");
         }
 
         return a.frameAndSend(writer, w.written(), body_at);
@@ -302,6 +319,15 @@ const FakeAgent = struct {
             var sr: wire.Reader = .init(signed);
             _ = try sr.string();
             try blob.string(a.script.answer_name orelse hostkey.name(algorithm));
+            try blob.string(try sr.string());
+        } else if (std.mem.eql(u8, asked_blob, a.p384Blob())) {
+            if (flags != agent.Flags.none) return a.sendFailure(writer);
+            var signed_storage: [signer_seam.max_signature_bytes]u8 = undefined;
+            const signer = a.p384_key.signer();
+            const signed = try signer.sign(signer.ctx, .ecdsa_sha2_nistp384, data, &signed_storage);
+            var sr: wire.Reader = .init(signed);
+            _ = try sr.string();
+            try blob.string(a.script.answer_name orelse "ecdsa-sha2-nistp384");
             try blob.string(try sr.string());
         } else {
             const key = for (&a.ed_keys, 0..) |*key, i| {
@@ -700,6 +726,73 @@ test "a server that lists only rsa-sha2-256 gets flag 2 for the agent's RSA key"
     defer client.close();
 
     try testing.expectEqual(@as(?u32, agent.Flags.rsa_sha2_256), f.fake.last_flags);
+}
+
+test "an ed25519 key and a P-384 key come in agent order and the P-384 signature verifies" {
+    var f = try Fixture.start(.{ .list_rsa_first = false, .list_p384 = true });
+    defer f.stop();
+
+    try testing.expectEqual(@as(usize, 2), try f.client.listIdentities());
+    const signers = f.client.signers();
+    try testing.expectEqual(hostkey.KeyType.ed25519, signers[0].key_type);
+    try testing.expectEqual(hostkey.KeyType.ecdsa_p384, signers[1].key_type);
+    try testing.expectEqualSlices(u8, f.fake.p384Blob(), signers[1].public_blob);
+
+    var out: [signer_seam.max_signature_bytes]u8 = undefined;
+    const signature = try signers[1].sign(signers[1].ctx, .ecdsa_sha2_nistp384, "a message", &out);
+    try testing.expectEqual(@as(?u32, agent.Flags.none), f.fake.last_flags);
+    const key = try hostkey.parse(f.fake.p384Blob(), .ecdsa_sha2_nistp384);
+    try hostkey.verify(key, .ecdsa_sha2_nistp384, signature, "a message");
+}
+
+test "a signature that names another curve than the key's is refused" {
+    var f = try Fixture.start(.{
+        .list_rsa_first = false,
+        .list_ed25519 = false,
+        .list_p384 = true,
+        .answer_name = "ecdsa-sha2-nistp256",
+    });
+    defer f.stop();
+
+    _ = try f.client.listIdentities();
+    var out: [signer_seam.max_signature_bytes]u8 = undefined;
+    const signer = f.client.signers()[0];
+    try testing.expectError(
+        error.SignatureFailed,
+        signer.sign(signer.ctx, .ecdsa_sha2_nistp384, "a message", &out),
+    );
+    try testing.expectEqual(@as(?AgentClient.Error, error.AgentWrongAlgorithm), f.client.fault);
+}
+
+test "a security key is skipped and a P-384 key after it is kept" {
+    var f = try Fixture.start(.{
+        .list_rsa_first = false,
+        .list_ed25519 = false,
+        .list_unusable = true,
+        .list_p384 = true,
+    });
+    defer f.stop();
+
+    try testing.expectEqual(@as(usize, 1), try f.client.listIdentities());
+    try testing.expectEqual(@as(u64, 1), f.client.counters.identities_skipped);
+    try testing.expectEqual(hostkey.KeyType.ecdsa_p384, f.client.signers()[0].key_type);
+}
+
+test "a publickey login with a P-384 key the agent holds completes" {
+    var f = try Fixture.start(.{ .list_rsa_first = false, .list_ed25519 = false, .list_p384 = true });
+    defer f.stop();
+
+    _ = try f.client.listIdentities();
+
+    const login = try Login.start(
+        .{ .user = "alice", .public_key = f.fake.p384Blob(), .methods = "publickey" },
+        f.client.signers(),
+    );
+    defer login.stop();
+
+    try login.run();
+    try testing.expect(login.authenticator.authenticated());
+    try testing.expectEqual(@as(?u32, agent.Flags.none), f.fake.last_flags);
 }
 
 test "signers reach the authenticator through Client, and no key file is read" {
