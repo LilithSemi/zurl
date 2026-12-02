@@ -41,6 +41,8 @@ const zurl_net = @import("zurl-net");
 const algorithms = @import("algorithms.zig");
 const cipher = @import("cipher.zig");
 const connection = @import("connection.zig");
+const ecdsa = @import("ecdsa.zig");
+const ecdsa_fixtures = @import("ecdsa_fixtures.zig");
 const hostkey = @import("hostkey.zig");
 const kex = @import("kex.zig");
 const messages = @import("messages.zig");
@@ -110,6 +112,9 @@ pub const Script = struct {
     /// client list that `host_key_names` also lists. Pair it with
     /// `host_key_names` that names both.
     both_host_keys: bool = false,
+    /// Present the ECDSA fixture key of this curve and sign with its
+    /// algorithm. Pair it with `host_key_names`.
+    ecdsa_host_key: ?ecdsa.Curve = null,
     /// The cipher names to offer, in both directions.
     cipher_names: []const u8 = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com",
     /// The compression names to offer.
@@ -118,7 +123,7 @@ pub const Script = struct {
     /// refuse.
     forge_signature: bool = false,
     /// Present the real host key and sign with another. The client must
-    /// refuse.
+    /// refuse. An ECDSA host key ignores this.
     wrong_signing_key: bool = false,
     /// Send an `SSH_MSG_IGNORE` and an `SSH_MSG_DEBUG` after the
     /// handshake, before the first echo.
@@ -400,6 +405,8 @@ host_key_blob_storage: [hostkey.max_blob_bytes]u8,
 host_key_blob_len: usize,
 /// Whether the key this run presents is the RSA one.
 present_rsa: bool,
+/// The curve of the ECDSA key this run presents, or null.
+present_curve: ?ecdsa.Curve,
 
 reader: ?*std.Io.Reader,
 writer: ?*std.Io.Writer,
@@ -491,6 +498,7 @@ pub fn start(s: *Server, script: Script) !void {
     s.script = script;
     s.host_key = try Ed25519.KeyPair.generateDeterministic(host_key_seed);
     s.present_rsa = script.rsa_host_key;
+    s.present_curve = script.ecdsa_host_key;
     try s.writeHostKeyBlob();
 
     s.reader = null;
@@ -583,10 +591,34 @@ fn writeRsaBlob(blob: *wire.Writer) !void {
     try blob.mpint(key.n[0..key.n_len]);
 }
 
+/// The ECDSA fixture key of `curve`.
+fn ecdsaFixtureKey(curve: ecdsa.Curve) !ecdsa.SecretKey {
+    const pair = ecdsa_fixtures.hostPair(curve);
+    var q: [ecdsa.max_point_bytes]u8 = undefined;
+    var d: [ecdsa.max_scalar_bytes]u8 = undefined;
+    const q_bytes = try std.fmt.hexToBytes(&q, pair.q);
+    const d_bytes = try std.fmt.hexToBytes(&d, pair.d);
+    var mpint_storage: [ecdsa.max_scalar_bytes + 8]u8 = undefined;
+    var w: wire.Writer = .init(&mpint_storage);
+    try w.mpint(d_bytes);
+    return ecdsa.secretFromParts(curve, q_bytes, w.written()[4..]);
+}
+
+/// Writes the blob of the ECDSA fixture key of `curve`.
+fn writeEcdsaBlob(blob: *wire.Writer, curve: ecdsa.Curve) !void {
+    var key = try ecdsaFixtureKey(curve);
+    defer key.deinit();
+    try blob.string(ecdsa.keyTypeName(curve));
+    try blob.string(ecdsa.curveName(curve));
+    try blob.string(key.public.sec1());
+}
+
 /// Writes the blob of the key this run presents.
 fn writeHostKeyBlob(s: *Server) !void {
     var blob: wire.Writer = .init(&s.host_key_blob_storage);
-    if (s.present_rsa) {
+    if (s.present_curve) |curve| {
+        try writeEcdsaBlob(&blob, curve);
+    } else if (s.present_rsa) {
         try writeRsaBlob(&blob);
     } else {
         try blob.string("ssh-ed25519");
@@ -603,6 +635,16 @@ pub fn rsaKnownHostsLine(out: []u8, host: []const u8) ![]u8 {
     var text: [hostkey.max_blob_bytes * 2]u8 = undefined;
     const encoded = std.base64.standard.Encoder.encode(&text, blob.written());
     return std.fmt.bufPrint(out, "{s} ssh-rsa {s}\n", .{ host, encoded });
+}
+
+/// The `known_hosts` line text for the ECDSA key of `curve`, into `out`.
+pub fn ecdsaKnownHostsLine(out: []u8, host: []const u8, curve: ecdsa.Curve) ![]u8 {
+    var blob_storage: [hostkey.max_blob_bytes]u8 = undefined;
+    var blob: wire.Writer = .init(&blob_storage);
+    try writeEcdsaBlob(&blob, curve);
+    var text: [hostkey.max_blob_bytes * 2]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&text, blob.written());
+    return std.fmt.bufPrint(out, "{s} {s} {s}\n", .{ host, ecdsa.keyTypeName(curve), encoded });
 }
 
 /// The host key blob this fixture presents.
@@ -888,6 +930,7 @@ fn runKexServer(s: *Server, received: ?[]const u8) !void {
             if (!names.contains(name)) continue;
             const algorithm = hostkey.fromName(name) orelse continue;
             s.present_rsa = hostkey.keyTypeOf(algorithm) == .rsa;
+            s.present_curve = hostkey.curveOf(hostkey.keyTypeOf(algorithm));
             break;
         }
         try s.writeHostKeyBlob();
@@ -930,7 +973,13 @@ fn runKexServer(s: *Server, received: ?[]const u8) !void {
     try reply.string(&pair.public_key);
     var signature_storage: [512]u8 = undefined;
     var signature_writer: wire.Writer = .init(&signature_storage);
-    if (s.present_rsa) {
+    if (s.present_curve) |curve| {
+        var key = try ecdsaFixtureKey(curve);
+        defer key.deinit();
+        var body: [2 * (4 + 1 + ecdsa.max_scalar_bytes)]u8 = undefined;
+        try signature_writer.string(ecdsa.keyTypeName(curve));
+        try signature_writer.string(try ecdsa.sign(&key, &signed, &body));
+    } else if (s.present_rsa) {
         var signature: [rsa.max_modulus_bytes]u8 = undefined;
         try signature_writer.string("rsa-sha2-512");
         const bits: usize = if (s.script.wrong_signing_key) wrong_rsa_bits else host_key_bits;

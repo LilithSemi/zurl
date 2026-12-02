@@ -1039,25 +1039,25 @@ test "a revocation beats a match that came before it in the file" {
 
 test "a host on record under another key type is not an unknown host" {
     // **The wrong message here writes an attacker's key into the file.** A
-    // user whose record holds an ECDSA key and who is told the host is
+    // user whose record holds a DSA key and who is told the host is
     // unknown runs `ssh-keyscan`, and `ssh-keyscan` appends whatever key
     // the peer in front of them presents. The host is on record, and the
     // answer has to say so.
     var blob_storage: [max_key_bytes]u8 = undefined;
     const blob = sampleBlob(&blob_storage);
-    const ecdsa_line = "[127.0.0.1]:2222 ecdsa-sha2-nistp256 " ++
-        "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY=";
+    const dsa_line = "[127.0.0.1]:2222 ssh-dss " ++
+        "AAAAB3NzaC1kc3M=";
 
     var counters: Counters = .{};
     try testing.expectEqual(Outcome.algorithm_unknown, search(
-        ecdsa_line,
+        dsa_line,
         .{ .host = "127.0.0.1", .port = 2222 },
         blob,
         &counters,
     ));
     try testing.expectEqual(@as(u64, 1), counters.other_algorithm);
 
-    var checker: Checker = .{ .policy = .{ .known_hosts = ecdsa_line } };
+    var checker: Checker = .{ .policy = .{ .known_hosts = dsa_line } };
     const key = try hostkey.parse(blob, .ssh_ed25519);
     try testing.expectError(
         error.HostKeyAlgorithmUnknown,
@@ -1069,7 +1069,7 @@ test "a host on record under another key type is not an unknown host" {
     // round the two lines are.
     var second: Counters = .{};
     try testing.expectEqual(Outcome.match, search(
-        ecdsa_line ++ "\n" ++ sample_plain_line ++ "\n",
+        dsa_line ++ "\n" ++ sample_plain_line ++ "\n",
         .{ .host = "127.0.0.1", .port = 2222 },
         blob,
         &second,
@@ -1206,7 +1206,7 @@ test "a comment, a blank line, and a line with too few fields are skipped and co
 }
 
 test "a key algorithm this build cannot verify names the host and not the key" {
-    const text = "example.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY=";
+    const text = "example.com ssh-dss AAAAB3NzaC1kc3M=";
     var counters: Counters = .{};
     try testing.expectEqual(Outcome.algorithm_unknown, search(
         text,
@@ -1567,7 +1567,7 @@ test "an ed25519 line with an RSA key presented is another type on record" {
     try testing.expectError(error.HostKeyOtherTypeKnown, checker.check(rsa_peer, key, blob));
 
     // A line of a type this build cannot verify beside it changes nothing.
-    const mixed = "[127.0.0.1]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY=\n" ++
+    const mixed = "[127.0.0.1]:2222 ssh-dss AAAAB3NzaC1kc3M=\n" ++
         sample_plain_line;
     try testing.expectEqual(Outcome.other_type_known, search(mixed, rsa_peer, blob, &counters));
 
@@ -1620,4 +1620,23 @@ test "knownTypes is empty under a pin and under insecure" {
     try testing.expect(md5.knownTypes(rsa_peer).eql(.empty));
     var insecure: Checker = .{ .policy = .{ .known_hosts = rsa_line, .insecure = true } };
     try testing.expect(insecure.knownTypes(rsa_peer).eql(.empty));
+}
+
+test "an ECDSA record with a key of another type presented is a different type" {
+    // Only the type field and the blob bytes decide this outcome.
+    const p256_line = "[127.0.0.1]:2222 ecdsa-sha2-nistp256 " ++
+        "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY=";
+    const peer: hostkey.Peer = .{ .host = "127.0.0.1", .port = 2222 };
+    var counters: Counters = .{};
+
+    const p384_blob = "\x00\x00\x00\x13ecdsa-sha2-nistp384\x00\x00\x00\x08nistp384";
+    try testing.expectEqual(Outcome.other_type_known, search(p256_line, peer, p384_blob, &counters));
+
+    var blob_storage: [max_key_bytes]u8 = undefined;
+    const ed_blob = sampleBlob(&blob_storage);
+    try testing.expectEqual(Outcome.other_type_known, search(p256_line, peer, ed_blob, &counters));
+
+    var checker: Checker = .{ .policy = .{ .known_hosts = p256_line } };
+    const key = try hostkey.parse(ed_blob, .ssh_ed25519);
+    try testing.expectError(error.HostKeyOtherTypeKnown, checker.check(peer, key, ed_blob));
 }

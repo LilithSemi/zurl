@@ -55,6 +55,7 @@
 
 const std = @import("std");
 
+const ecdsa = @import("ecdsa.zig");
 const hostkey = @import("hostkey.zig");
 const rsa = @import("rsa.zig");
 const signer_seam = @import("signer.zig");
@@ -300,6 +301,9 @@ pub const RsaSecret = struct {
 pub const Secret = union(hostkey.KeyType) {
     ed25519: Ed25519.KeyPair,
     rsa: RsaSecret,
+    ecdsa_p256: ecdsa.SecretKey,
+    ecdsa_p384: ecdsa.SecretKey,
+    ecdsa_p521: ecdsa.SecretKey,
 };
 
 /// One private key, ready to sign with.
@@ -374,7 +378,11 @@ pub const PrivateKey = struct {
                 const hash: rsa.Hash = switch (algorithm) {
                     .rsa_sha2_512 => .sha512,
                     .rsa_sha2_256 => .sha256,
-                    .ssh_ed25519 => return error.SignatureFailed,
+                    .ssh_ed25519,
+                    .ecdsa_sha2_nistp256,
+                    .ecdsa_sha2_nistp384,
+                    .ecdsa_sha2_nistp521,
+                    => return error.SignatureFailed,
                 };
                 var storage: [rsa.max_modulus_bytes]u8 = undefined;
                 defer std.crypto.secureZero(u8, &storage);
@@ -383,6 +391,7 @@ pub const PrivateKey = struct {
                 try w.string(hostkey.name(algorithm));
                 try w.string(signature);
             },
+            .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => return error.SignatureFailed,
         }
         return w.written();
     }
@@ -416,6 +425,7 @@ pub const PrivateKey = struct {
                 std.crypto.secureZero(u8, &pair.public_key.bytes);
             },
             .rsa => |*s| std.crypto.secureZero(u8, std.mem.asBytes(s)),
+            .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => |*s| s.deinit(),
         }
         std.crypto.secureZero(u8, &k.public_blob_storage);
         std.crypto.secureZero(u8, &k.comment_storage);
@@ -534,6 +544,7 @@ pub fn parseContainer(
     const declared = public_reader.string() catch return error.PrivateKeyMalformed;
     const key_type = hostkey.keyTypeFromName(declared) orelse
         return error.PrivateKeyAlgorithmUnsupported;
+    if (hostkey.curveOf(key_type) != null) return error.PrivateKeyAlgorithmUnsupported;
 
     const private_section = r.string() catch return error.PrivateKeyMalformed;
     if (!r.atEnd()) return error.PrivateKeyMalformed;
@@ -638,6 +649,7 @@ fn readSection(
     if (!std.mem.eql(u8, declared, hostkey.keyTypeName(key_type))) return error.PrivateKeyCorrupt;
 
     switch (key_type) {
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => return error.PrivateKeyAlgorithmUnsupported,
         .ed25519 => {
             const public = r.string() catch return error.PrivateKeyMalformed;
             const secret = r.string() catch return error.PrivateKeyMalformed;
@@ -1067,18 +1079,11 @@ test "an ECDSA key is refused by name before any other work" {
         error.PrivateKeyAlgorithmUnsupported,
         parse(&key, testing.allocator, test_ecdsa_key, null),
     );
-
-    // The refusal has a reason a user can act on.
-    const reason = refusalFor("ecdsa-sha2-nistp256") orelse return error.TestExpectedReason;
-    try testing.expect(reason.len != 0);
 }
 
 test "every key type, cipher, and derivation this build refuses names a reason" {
     const key_types = [_][]const u8{
         "ssh-dss",
-        "ecdsa-sha2-nistp256",
-        "ecdsa-sha2-nistp384",
-        "ecdsa-sha2-nistp521",
         "sk-ssh-ed25519@openssh.com",
         "sk-ecdsa-sha2-nistp256@openssh.com",
         "ssh-ed25519-cert-v01@openssh.com",
@@ -1724,4 +1729,31 @@ test "a der length that is not definite and shortest is refused by name" {
     @memset(long[3..], 7);
     d = .{ .bytes = &long };
     try testing.expectEqual(@as(usize, 0x80), (try d.element(Der.tag_sequence)).len);
+}
+
+/// An encrypted ECDSA key, made with
+/// `ssh-keygen -q -t ecdsa -b 256 -N pass -a 2 -C enc@zurl.test -f enc`.
+const test_ecdsa_encrypted_key =
+    \\-----BEGIN OPENSSH PRIVATE KEY-----
+    \\b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABC5DrqSjd
+    \\U3qFAfz9w1cTehAAAAAgAAAAEAAABoAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlz
+    \\dHAyNTYAAABBBAFncOOMQjFqvB09ZevD9Ay+i7uOdjJbAEQTs5UvylSCnRFGZLzg8H/VbP
+    \\v1M8PKZg7Xxk7RyGS3nzeAtz1nmCAAAACwAcQ+TAr/lYAFbj7Yoxp00gFLYu45sTpFNtOE
+    \\B//uQEkzmcgDEjRF3sov1YQzmRKjkPs23pjLQmMVopznlagrrM++2wfnt1hoDHzfhFclWg
+    \\HydIdaSTgF9MOcJgMP+/tdPyXwhj9xgvpyNBMDdozxn32N4tTvn6JvnnbGP42dSg18+VlG
+    \\AePebV+1Bn4YCK0ZhCB/K59wvfFNGC3L9Kl5Cjojrjqs+Aect1MLBaLvplA=
+    \\-----END OPENSSH PRIVATE KEY-----
+    \\
+;
+
+test "an encrypted ECDSA key is refused by name before any passphrase work" {
+    var key: PrivateKey = undefined;
+    try testing.expectError(
+        error.PrivateKeyAlgorithmUnsupported,
+        parse(&key, testing.allocator, test_ecdsa_encrypted_key, null),
+    );
+    try testing.expectError(
+        error.PrivateKeyAlgorithmUnsupported,
+        parse(&key, testing.allocator, test_ecdsa_encrypted_key, "wrong"),
+    );
 }

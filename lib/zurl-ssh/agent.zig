@@ -269,7 +269,9 @@ pub const Identity = struct {
     /// The type of this key, or null when this build cannot sign with it.
     pub fn keyType(identity: Identity) ?hostkey.KeyType {
         const name = identity.algorithm() orelse return null;
-        return hostkey.keyTypeFromName(name);
+        const found = hostkey.keyTypeFromName(name) orelse return null;
+        if (hostkey.curveOf(found) != null) return null;
+        return found;
     }
 
     /// Whether this build can sign with a key of this type.

@@ -111,7 +111,14 @@ pub const offered_kex = [_][]const u8{
 const offered_kex_first = offered_kex ++ [_][]const u8{ext_info_client};
 
 /// The host key names this build can verify, in preference order.
-pub const offered_host_key = [_][]const u8{ "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256" };
+pub const offered_host_key = [_][]const u8{
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+};
 
 /// `offered_host_key`, with the algorithms of the key types in `prefer` moved
 /// to the front. Each group keeps its order.
@@ -618,13 +625,22 @@ test "known key types move their algorithms to the front of the host key list" {
     var storage: [kexinit_bytes]u8 = undefined;
     const rsa_first = try writeKexinit(&storage, @splat(0), .initOne(.rsa), true);
     const parsed = try parseKexinit(rsa_first);
-    try testing.expectEqualStrings("rsa-sha2-512,rsa-sha2-256,ssh-ed25519", parsed.host_key.text);
+    try testing.expectEqualStrings("rsa-sha2-512,rsa-sha2-256,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521", parsed.host_key.text);
 
-    const plain = "ssh-ed25519,rsa-sha2-512,rsa-sha2-256";
+    const plain = "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256";
     const none = try parseKexinit(try writeKexinit(&storage, @splat(0), .empty, true));
     try testing.expectEqualStrings(plain, none.host_key.text);
     const ed = try parseKexinit(try writeKexinit(&storage, @splat(0), .initOne(.ed25519), true));
     try testing.expectEqualStrings(plain, ed.host_key.text);
+}
+
+test "a known ECDSA key type moves its algorithm to the front" {
+    var storage: [kexinit_bytes]u8 = undefined;
+    const parsed = try parseKexinit(try writeKexinit(&storage, @splat(0), .initOne(.ecdsa_p384), true));
+    try testing.expectEqualStrings(
+        "ecdsa-sha2-nistp384,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256",
+        parsed.host_key.text,
+    );
 }
 
 test "negotiate follows the order the client wrote" {

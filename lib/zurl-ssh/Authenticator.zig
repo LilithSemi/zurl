@@ -445,6 +445,7 @@ pub fn chooseAlgorithm(key_type: hostkey.KeyType, server_sig_algs: ?wire.NameLis
             if (list.contains(hostkey.name(.rsa_sha2_256))) return .rsa_sha2_256;
             return null;
         },
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => return null,
     }
 }
 

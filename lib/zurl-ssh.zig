@@ -16,7 +16,7 @@
 //! | category | supported | refused |
 //! | --- | --- | --- |
 //! | key exchange | `curve25519-sha256`, `curve25519-sha256@libssh.org` | everything else |
-//! | host key | `ssh-ed25519`, `rsa-sha2-512`, `rsa-sha2-256` | `ssh-rsa` signatures, `ssh-dss`, the three `ecdsa-sha2-nistp*` |
+//! | host key | `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`, `rsa-sha2-512`, `rsa-sha2-256` | `ssh-rsa` signatures, `ssh-dss` |
 //! | cipher | `aes256-gcm@openssh.com`, `chacha20-poly1305@openssh.com` | everything else |
 //! | MAC | implicit in both ciphers | every named MAC |
 //! | compression | `none` | `zlib`, `zlib@openssh.com` |
@@ -177,7 +177,7 @@ test {
 
 test "the package names only the algorithms it can run" {
     try std.testing.expectEqual(@as(usize, 2), algorithms.supported_kex.len);
-    try std.testing.expectEqual(@as(usize, 3), algorithms.offered_host_key.len);
+    try std.testing.expectEqual(@as(usize, 6), algorithms.offered_host_key.len);
     try std.testing.expectEqual(@as(usize, 2), algorithms.offered_cipher.len);
     try std.testing.expectEqual(@as(usize, 0), algorithms.offered_mac.len);
     try std.testing.expectEqual(@as(usize, 1), algorithms.offered_compression.len);

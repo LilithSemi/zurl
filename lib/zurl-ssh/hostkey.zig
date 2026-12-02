@@ -16,11 +16,12 @@
 //! compile. A later task that adds `known_hosts` writes a `Verifier` and
 //! changes nothing else.
 //!
-//! **What this build supports, and what it refuses by name.** Two key
-//! types, `ssh-ed25519` and `ssh-rsa`, and three signature algorithms.
+//! **What this build supports, and what it refuses by name.** Five key
+//! types, `ssh-ed25519`, `ssh-rsa` and the three NIST ECDSA curves, and
+//! six signature algorithms.
 //! `KeyType` names what a key is and `Algorithm` names how it signs, so
 //! one RSA key gives `rsa-sha2-512` and `rsa-sha2-256`. The SHA-1
-//! `ssh-rsa` signature is a refusal, and so are DSA, ECDSA and the host
+//! `ssh-rsa` signature is a refusal, and so are DSA and the host
 //! certificates. `refusalFor` names each one and says why, so a user gets
 //! a reason instead of a blank negotiation failure.
 //!
@@ -30,6 +31,7 @@
 
 const std = @import("std");
 
+const ecdsa = @import("ecdsa.zig");
 const rsa = @import("rsa.zig");
 const wire = @import("wire.zig");
 
@@ -41,6 +43,9 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const KeyType = enum {
     ed25519,
     rsa,
+    ecdsa_p256,
+    ecdsa_p384,
+    ecdsa_p521,
 };
 
 /// A set of key types.
@@ -51,6 +56,9 @@ pub fn keyTypeName(t: KeyType) []const u8 {
     return switch (t) {
         .ed25519 => "ssh-ed25519",
         .rsa => "ssh-rsa",
+        .ecdsa_p256 => "ecdsa-sha2-nistp256",
+        .ecdsa_p384 => "ecdsa-sha2-nistp384",
+        .ecdsa_p521 => "ecdsa-sha2-nistp521",
     };
 }
 
@@ -68,6 +76,9 @@ pub const Algorithm = enum {
     ssh_ed25519,
     rsa_sha2_512,
     rsa_sha2_256,
+    ecdsa_sha2_nistp256,
+    ecdsa_sha2_nistp384,
+    ecdsa_sha2_nistp521,
 };
 
 /// The name of `a` on the wire.
@@ -76,6 +87,9 @@ pub fn name(a: Algorithm) []const u8 {
         .ssh_ed25519 => "ssh-ed25519",
         .rsa_sha2_512 => "rsa-sha2-512",
         .rsa_sha2_256 => "rsa-sha2-256",
+        .ecdsa_sha2_nistp256 => "ecdsa-sha2-nistp256",
+        .ecdsa_sha2_nistp384 => "ecdsa-sha2-nistp384",
+        .ecdsa_sha2_nistp521 => "ecdsa-sha2-nistp521",
     };
 }
 
@@ -93,6 +107,19 @@ pub fn keyTypeOf(a: Algorithm) KeyType {
     return switch (a) {
         .ssh_ed25519 => .ed25519,
         .rsa_sha2_512, .rsa_sha2_256 => .rsa,
+        .ecdsa_sha2_nistp256 => .ecdsa_p256,
+        .ecdsa_sha2_nistp384 => .ecdsa_p384,
+        .ecdsa_sha2_nistp521 => .ecdsa_p521,
+    };
+}
+
+/// The curve of an ECDSA key type, or null for any other type.
+pub fn curveOf(t: KeyType) ?ecdsa.Curve {
+    return switch (t) {
+        .ecdsa_p256 => .p256,
+        .ecdsa_p384 => .p384,
+        .ecdsa_p521 => .p521,
+        .ed25519, .rsa => null,
     };
 }
 
@@ -100,7 +127,7 @@ fn rsaHash(a: Algorithm) rsa.Hash {
     return switch (a) {
         .rsa_sha2_512 => .sha512,
         .rsa_sha2_256 => .sha256,
-        .ssh_ed25519 => unreachable,
+        .ssh_ed25519, .ecdsa_sha2_nistp256, .ecdsa_sha2_nistp384, .ecdsa_sha2_nistp521 => unreachable,
     };
 }
 
@@ -139,18 +166,6 @@ pub fn refusalRow(text: []const u8) ?Refusal {
             .reason = "DSA with a 1024 bit key is too weak, and OpenSSH removed it",
         },
         .{
-            .algorithm = "ecdsa-sha2-nistp256",
-            .reason = "zurl offers Ed25519 and RSA host keys only",
-        },
-        .{
-            .algorithm = "ecdsa-sha2-nistp384",
-            .reason = "zurl offers Ed25519 and RSA host keys only",
-        },
-        .{
-            .algorithm = "ecdsa-sha2-nistp521",
-            .reason = "zurl offers Ed25519 and RSA host keys only",
-        },
-        .{
             .algorithm = "ssh-ed25519-cert-v01@openssh.com",
             .reason = "zurl reads no certificate host key, so the plain ssh-ed25519 key is needed",
         },
@@ -173,7 +188,7 @@ pub const ParseError = wire.ReadError || error{
     HostKeyAlgorithmMismatch,
     /// The key or the signature is not the size its algorithm gives.
     HostKeyMalformed,
-    /// The 32 bytes are not a point on the curve, or they are not the
+    /// The key bytes are not a point on the curve, or they are not the
     /// canonical form of one.
     HostKeyNotCanonical,
     /// The RSA modulus has fewer than `rsa.min_modulus_bits` bits.
@@ -206,6 +221,9 @@ pub const RsaKey = struct {
 pub const PublicKey = union(KeyType) {
     ed25519: Ed25519.PublicKey,
     rsa: RsaKey,
+    ecdsa_p256: ecdsa.PublicKey,
+    ecdsa_p384: ecdsa.PublicKey,
+    ecdsa_p521: ecdsa.PublicKey,
 
     /// Which type of key this is.
     pub fn keyType(key: PublicKey) KeyType {
@@ -229,6 +247,18 @@ pub const max_signature_blob_bytes = string_head + "rsa-sha2-512".len +
     string_head + rsa.max_modulus_bytes;
 
 const string_head = 4;
+
+comptime {
+    for (std.enums.values(ecdsa.Curve)) |curve| {
+        const blob = string_head + ecdsa.keyTypeName(curve).len +
+            string_head + ecdsa.curveName(curve).len +
+            string_head + ecdsa.pointBytes(curve);
+        const signature = string_head + ecdsa.keyTypeName(curve).len +
+            string_head + 2 * (string_head + 1 + ecdsa.scalarBytes(curve));
+        std.debug.assert(blob <= max_blob_bytes);
+        std.debug.assert(signature <= max_signature_blob_bytes);
+    }
+}
 
 /// Reads a host key blob, RFC 4253 section 6.6 and RFC 8709 section 4.
 ///
@@ -269,6 +299,21 @@ pub fn parse(blob: []const u8, expected: Algorithm) ParseError!PublicKey {
             @memcpy(key.n_storage[0..key.n_len], parsed.n);
             @memcpy(key.e_storage[0..key.e_len], parsed.e);
             return .{ .rsa = key };
+        },
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => {
+            const curve = curveOf(found).?;
+            const curve_name = try r.string();
+            const q = try r.string();
+            if (!r.atEnd()) return error.HostKeyMalformed;
+            const parsed = ecdsa.parsePublic(curve, curve_name, q) catch |err| return switch (err) {
+                error.PointInvalid => error.HostKeyNotCanonical,
+                else => error.HostKeyMalformed,
+            };
+            return switch (curve) {
+                .p256 => .{ .ecdsa_p256 = parsed },
+                .p384 => .{ .ecdsa_p384 = parsed },
+                .p521 => .{ .ecdsa_p521 = parsed },
+            };
         },
     }
 }
@@ -318,6 +363,14 @@ pub fn verify(
             if (!r.atEnd()) return error.HostKeyMalformed;
             public.view().verify(rsaHash(algorithm), message, bytes) catch
                 return error.HostKeySignatureInvalid;
+        },
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => |*public| {
+            const body = try r.string();
+            if (!r.atEnd()) return error.HostKeyMalformed;
+            ecdsa.verify(public, message, body) catch |err| return switch (err) {
+                error.SignatureInvalid => error.HostKeySignatureInvalid,
+                else => error.HostKeyMalformed,
+            };
         },
     }
 }
@@ -569,9 +622,6 @@ test "every algorithm this build refuses gives a reason a user can act on" {
     const refused = [_][]const u8{
         "ssh-rsa",
         "ssh-dss",
-        "ecdsa-sha2-nistp256",
-        "ecdsa-sha2-nistp384",
-        "ecdsa-sha2-nistp521",
         "ssh-ed25519-cert-v01@openssh.com",
     };
     for (refused) |algorithm| {
@@ -585,6 +635,9 @@ test "every algorithm this build refuses gives a reason a user can act on" {
     try testing.expectEqual(@as(?[]const u8, null), refusalFor("ssh-ed25519"));
     try testing.expectEqual(@as(?[]const u8, null), refusalFor("rsa-sha2-512"));
     try testing.expectEqual(@as(?[]const u8, null), refusalFor("rsa-sha2-256"));
+    try testing.expectEqual(@as(?[]const u8, null), refusalFor("ecdsa-sha2-nistp256"));
+    try testing.expectEqual(@as(?[]const u8, null), refusalFor("ecdsa-sha2-nistp384"));
+    try testing.expectEqual(@as(?[]const u8, null), refusalFor("ecdsa-sha2-nistp521"));
 }
 
 test "a Verifier is called with the peer, the key, and the blob" {
@@ -774,4 +827,131 @@ test "the largest ssh-rsa blob fits max_blob_bytes" {
     try w.mpint("\xff\xff\xff\xff");
     try w.mpint(&n);
     try testing.expectEqual(max_blob_bytes, w.written().len);
+}
+
+const ecdsa_fixtures = @import("ecdsa_fixtures.zig");
+
+const EcdsaCase = struct {
+    algorithm: Algorithm,
+    vector: ecdsa_fixtures.Vector,
+};
+
+const ecdsa_cases = [_]EcdsaCase{
+    .{ .algorithm = .ecdsa_sha2_nistp256, .vector = ecdsa_fixtures.p256 },
+    .{ .algorithm = .ecdsa_sha2_nistp384, .vector = ecdsa_fixtures.p384 },
+    .{ .algorithm = .ecdsa_sha2_nistp521, .vector = ecdsa_fixtures.p521 },
+};
+
+/// A key blob with a type name, a curve name and a point of its own.
+fn ecdsaBlob(out: []u8, type_name: []const u8, curve_name: []const u8, q_hex: []const u8) ![]const u8 {
+    var q: [ecdsa.max_point_bytes]u8 = undefined;
+    const point = try std.fmt.hexToBytes(&q, q_hex);
+    var w: wire.Writer = .init(out);
+    try w.string(type_name);
+    try w.string(curve_name);
+    try w.string(point);
+    return w.written();
+}
+
+/// A signature blob that carries `name_text` over the r and s of `v`.
+fn ecdsaSignature(out: []u8, name_text: []const u8, v: ecdsa_fixtures.Vector) ![]const u8 {
+    var r: [ecdsa.max_scalar_bytes]u8 = undefined;
+    var s: [ecdsa.max_scalar_bytes]u8 = undefined;
+    const r_bytes = try std.fmt.hexToBytes(&r, v.r);
+    const s_bytes = try std.fmt.hexToBytes(&s, v.s);
+    var body_storage: [2 * (4 + 1 + ecdsa.max_scalar_bytes)]u8 = undefined;
+    var body: wire.Writer = .init(&body_storage);
+    try body.mpint(r_bytes);
+    try body.mpint(s_bytes);
+    var w: wire.Writer = .init(out);
+    try w.string(name_text);
+    try w.string(body.written());
+    return w.written();
+}
+
+test "an ECDSA signature blob verifies under the curve of its key" {
+    for (ecdsa_cases) |c| {
+        const type_name = name(c.algorithm);
+        const curve = curveOf(keyTypeOf(c.algorithm)).?;
+        var blob_storage: [max_blob_bytes]u8 = undefined;
+        const blob = try ecdsaBlob(&blob_storage, type_name, ecdsa.curveName(curve), c.vector.q);
+        const key = try parse(blob, c.algorithm);
+        try testing.expectEqual(keyTypeOf(c.algorithm), key.keyType());
+
+        var out: [max_signature_blob_bytes]u8 = undefined;
+        const signature_blob = try ecdsaSignature(&out, type_name, c.vector);
+        try verify(key, c.algorithm, signature_blob, c.vector.msg);
+        try testing.expectError(
+            error.HostKeySignatureInvalid,
+            verify(key, c.algorithm, signature_blob, "another message"),
+        );
+    }
+}
+
+test "an ECDSA blob whose curve does not match its type is refused" {
+    var storage: [max_blob_bytes]u8 = undefined;
+    // The type says nistp256, and the curve name and the point are P-384.
+    try testing.expectError(error.HostKeyMalformed, parse(
+        try ecdsaBlob(&storage, "ecdsa-sha2-nistp256", "nistp384", ecdsa_fixtures.p384.q),
+        .ecdsa_sha2_nistp256,
+    ));
+    // The type and the curve name say nistp256, and the point is P-384.
+    try testing.expectError(error.HostKeyNotCanonical, parse(
+        try ecdsaBlob(&storage, "ecdsa-sha2-nistp256", "nistp256", ecdsa_fixtures.p384.q),
+        .ecdsa_sha2_nistp256,
+    ));
+    // A blob of one curve does not read under the algorithm of another.
+    try testing.expectError(error.HostKeyAlgorithmMismatch, parse(
+        try ecdsaBlob(&storage, "ecdsa-sha2-nistp384", "nistp384", ecdsa_fixtures.p384.q),
+        .ecdsa_sha2_nistp256,
+    ));
+    // Bytes behind the point.
+    var longer: [max_blob_bytes + 8]u8 = undefined;
+    const good = try ecdsaBlob(&longer, "ecdsa-sha2-nistp256", "nistp256", ecdsa_fixtures.p256.q);
+    @memcpy(longer[good.len..][0..1], "x");
+    try testing.expectError(
+        error.HostKeyMalformed,
+        parse(longer[0 .. good.len + 1], .ecdsa_sha2_nistp256),
+    );
+}
+
+test "an ECDSA signature blob of another curve is refused" {
+    var blob_storage: [max_blob_bytes]u8 = undefined;
+    const key = try parse(
+        try ecdsaBlob(&blob_storage, "ecdsa-sha2-nistp384", "nistp384", ecdsa_fixtures.p384.q),
+        .ecdsa_sha2_nistp384,
+    );
+    var out: [max_signature_blob_bytes]u8 = undefined;
+
+    // A genuine P-256 signature under its own name, with nistp384 negotiated.
+    try testing.expectError(error.HostKeyAlgorithmMismatch, verify(
+        key,
+        .ecdsa_sha2_nistp384,
+        try ecdsaSignature(&out, "ecdsa-sha2-nistp256", ecdsa_fixtures.p256),
+        ecdsa_fixtures.p256.msg,
+    ));
+    // The right name with the r and s of a P-256 signature.
+    try testing.expectError(error.HostKeySignatureInvalid, verify(
+        key,
+        .ecdsa_sha2_nistp384,
+        try ecdsaSignature(&out, "ecdsa-sha2-nistp384", ecdsa_fixtures.p256),
+        ecdsa_fixtures.p256.msg,
+    ));
+    // An ECDSA signature does not verify under an ed25519 key.
+    const ed_key = try parse(openssh_blob, .ssh_ed25519);
+    try testing.expectError(error.HostKeyAlgorithmMismatch, verify(
+        ed_key,
+        .ecdsa_sha2_nistp384,
+        try ecdsaSignature(&out, "ecdsa-sha2-nistp384", ecdsa_fixtures.p384),
+        ecdsa_fixtures.p384.msg,
+    ));
+    // A body that is not two mpints.
+    var bad: [64]u8 = undefined;
+    var w: wire.Writer = .init(&bad);
+    try w.string("ecdsa-sha2-nistp384");
+    try w.string("junk");
+    try testing.expectError(
+        error.HostKeyMalformed,
+        verify(key, .ecdsa_sha2_nistp384, w.written(), ecdsa_fixtures.p384.msg),
+    );
 }

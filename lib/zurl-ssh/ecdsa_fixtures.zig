@@ -1,5 +1,7 @@
 //! Known-answer vectors for `ecdsa.zig`. Every value is big-endian hex.
 
+const ecdsa = @import("ecdsa.zig");
+
 pub const Vector = struct {
     msg: []const u8,
     d: []const u8,
@@ -41,3 +43,38 @@ pub const p521: Vector = .{
 
 /// The order n of P-256.
 pub const p256_n = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+
+/// A key pair for each curve, big-endian hex.
+pub const Pair = struct {
+    d: []const u8,
+    q: []const u8,
+};
+
+// For each {bits} in 256, 384 and 521:
+//   ssh-keygen -q -t ecdsa -b {bits} -N '' -f k
+//   cp k k.pem && ssh-keygen -q -p -m PEM -N '' -f k.pem
+//   openssl ec -in k.pem -text -noout
+// The `priv` and `pub` fields of the openssl output, joined. The public
+// blob of `k.pub` holds the same point.
+pub const host_p256: Pair = .{
+    .d = "f85aabee70a0bb6287bd203041cf9c14c1eb73ed5166524c6105a307b35fcebf",
+    .q = "0471bd02eb44af9fdfbbb85b899dd7061a68c36ee633b9fabced9a5dd8b9baa09468692672deb9d30ed6b6a0d232b0a8812b315001e4245cdd554522f28e09c3b5",
+};
+
+pub const host_p384: Pair = .{
+    .d = "4cb28bad7f4715e4d2c7919fc798dbac25fab9d2fbd980e9bf61d2866825a42c0391dcd9cafb87e4895d67ceec46a5bc",
+    .q = "04c1e7de0273cc0731f3150047109b166fdefc703b88b2927bf0faf4eb884380d8900925ed008f53ccd6c2dd40de7081c8d852ab1c08f24bc6f66ce51018ff1fbb43084052f94e4f41ea807c6bd0ede9821734b837b6ca92b6d19246593f833e69",
+};
+
+pub const host_p521: Pair = .{
+    .d = "003927d56a15b2ad36007c8d4115d7016a2941dca8226933dd4931f4238845ef0c2f8c5646eaeb574098bc063d1df1440dee1d5816ba1f162944f259752f220ffc5d",
+    .q = "040128240de3449e44e60f9d9c3516a954e1a8019a14378358a5ba5a7fbd0d73655dc2878896c7bf09b347df9f584ca870422010eb8b6ea8bb9aefca53432b469de9fc0151bb1c529981e3d3374cd71defa554c8e69ca9701864a8658723b0f1c857f931a5701f787d37301f1b578dcfe95220d8c1bfbd09c88a37e7c8857454a514ba4e2a",
+};
+
+pub fn hostPair(curve: ecdsa.Curve) Pair {
+    return switch (curve) {
+        .p256 => host_p256,
+        .p384 => host_p384,
+        .p521 => host_p521,
+    };
+}

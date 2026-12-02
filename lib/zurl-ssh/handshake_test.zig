@@ -19,6 +19,7 @@ const zurl_net = @import("zurl-net");
 const Transport = @import("Transport.zig");
 const algorithms = @import("algorithms.zig");
 const cipher = @import("cipher.zig");
+const ecdsa = @import("ecdsa.zig");
 const hostkey = @import("hostkey.zig");
 const knownhosts = @import("knownhosts.zig");
 const messages = @import("messages.zig");
@@ -842,4 +843,68 @@ test "ext-info with two server-sig-algs keeps the last" {
     try f.transport.handshake();
     try testing.expectError(error.EndOfStream, f.transport.receive());
     try testing.expectEqualStrings("rsa-sha2-512", f.transport.serverSigAlgs().?.text);
+}
+
+const ecdsa_curves = [_]ecdsa.Curve{ .p256, .p384, .p521 };
+
+test "a handshake completes with each ECDSA host key" {
+    for (ecdsa_curves) |curve| {
+        var f = try Fixture.start(
+            .{ .ecdsa_host_key = curve, .host_key_names = ecdsa.keyTypeName(curve), .echo_count = 1 },
+            .{},
+        );
+        defer f.stop();
+
+        try f.transport.handshake();
+        const choice = f.transport.negotiated() orelse return error.TestExpectedChoice;
+        try testing.expectEqualStrings(ecdsa.keyTypeName(curve), hostkey.name(choice.host_key));
+        try testing.expectEqualSlices(u8, f.server.hostKeyBlob(), f.transport.hostKeyBlob().?);
+
+        try f.transport.send("\x50hello over ssh");
+        try testing.expectEqualStrings("\x50hello over ssh", try f.transport.receive());
+    }
+}
+
+test "an ECDSA host key signed with a forged hash is refused" {
+    for (ecdsa_curves) |curve| {
+        var f = try Fixture.start(
+            .{ .ecdsa_host_key = curve, .host_key_names = ecdsa.keyTypeName(curve), .forge_signature = true },
+            .{},
+        );
+        defer f.stop();
+
+        try testing.expectError(error.HostKeySignatureInvalid, f.transport.handshake());
+    }
+}
+
+test "a host that holds an ECDSA key presents the one known_hosts records" {
+    var f = try Fixture.start(.{
+        .both_host_keys = true,
+        .host_key_names = "ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512",
+    }, .{});
+    defer f.stop();
+
+    var line_storage: [4096]u8 = undefined;
+    const line = try test_server.ecdsaKnownHostsLine(&line_storage, "fixture.test", .p384);
+    var checker: knownhosts.Checker = .{ .policy = .{ .known_hosts = line } };
+    f.transport.options.verifier = checker.verifier();
+
+    try f.transport.handshake();
+    const choice = f.transport.negotiated() orelse return error.TestExpectedChoice;
+    try testing.expectEqual(hostkey.Algorithm.ecdsa_sha2_nistp384, choice.host_key);
+    try testing.expectEqual(knownhosts.Outcome.match, checker.outcome.?);
+}
+
+test "an ed25519 record with an ECDSA host key presented is a different type, not an unknown host" {
+    var f = try Fixture.start(
+        .{ .ecdsa_host_key = .p256, .host_key_names = "ecdsa-sha2-nistp256" },
+        .{},
+    );
+    defer f.stop();
+
+    const line = "fixture.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBSXOWfduUX3niH1fOUs65r8LXztaay/EzNvaCcYHJ+0\n";
+    var checker: knownhosts.Checker = .{ .policy = .{ .known_hosts = line } };
+    f.transport.options.verifier = checker.verifier();
+
+    try testing.expectError(error.HostKeyOtherTypeKnown, f.transport.handshake());
 }

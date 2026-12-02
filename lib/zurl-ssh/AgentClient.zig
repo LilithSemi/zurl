@@ -362,6 +362,7 @@ fn signFallible(
         .ssh_ed25519 => agent.Flags.none,
         .rsa_sha2_512 => agent.Flags.rsa_sha2_512,
         .rsa_sha2_256 => agent.Flags.rsa_sha2_256,
+        .ecdsa_sha2_nistp256, .ecdsa_sha2_nistp384, .ecdsa_sha2_nistp521 => agent.Flags.none,
     };
     const request = try agent.writeSignRequest(&c.request_storage, held.blob(), message, flags);
     c.counters.sign_requests += 1;
