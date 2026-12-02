@@ -76,14 +76,8 @@ fn encode(em: []u8, hash: Hash, message: []const u8) void {
     @memcpy(em[em.len - digest_len ..], digest[0..digest_len]);
 }
 
-/// The magnitude inside an SSH mpint. OpenSSH refuses a negative value, and
-/// a leading zero byte is legal only in front of a byte of 0x80 or more.
 fn mpintMagnitude(mpint: []const u8) Error![]const u8 {
-    if (mpint.len == 0) return mpint;
-    if (mpint[0] >= 0x80) return error.RsaMpintInvalid;
-    if (mpint[0] != 0) return mpint;
-    if (mpint.len < 2 or mpint[1] < 0x80) return error.RsaMpintInvalid;
-    return mpint[1..];
+    return wire.mpintMagnitude(mpint) catch error.RsaMpintInvalid;
 }
 
 fn modulusFrom(n: []const u8) Error!Modulus {

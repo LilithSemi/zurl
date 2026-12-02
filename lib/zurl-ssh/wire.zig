@@ -221,6 +221,19 @@ pub const Writer = struct {
     }
 };
 
+/// An mpint that RFC 4251 section 5 does not allow.
+pub const MpintError = error{MpintInvalid};
+
+/// The magnitude inside an SSH mpint. OpenSSH refuses a negative value, and
+/// a leading zero byte is legal only in front of a byte of 0x80 or more.
+pub fn mpintMagnitude(mpint: []const u8) MpintError![]const u8 {
+    if (mpint.len == 0) return mpint;
+    if (mpint[0] >= 0x80) return error.MpintInvalid;
+    if (mpint[0] != 0) return mpint;
+    if (mpint.len < 2 or mpint[1] < 0x80) return error.MpintInvalid;
+    return mpint[1..];
+}
+
 /// Takes the leading zero bytes off a big-endian magnitude.
 pub fn trimLeadingZeros(magnitude: []const u8) []const u8 {
     var start: usize = 0;
