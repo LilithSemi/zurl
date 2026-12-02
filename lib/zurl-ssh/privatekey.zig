@@ -1,9 +1,11 @@
-//! The `openssh-key-v1` private key format and the PKCS#1 `RSAPrivateKey`
-//! PEM format. Pure bytes, and testable against files `ssh-keygen` wrote.
+//! The `openssh-key-v1` private key format, the PKCS#1 `RSAPrivateKey` PEM
+//! format and the SEC1 `ECPrivateKey` PEM format. Pure bytes, and testable
+//! against files `ssh-keygen` wrote.
 //!
 //! What this module owns: the PEM wrapper, the base64 body, the container
 //! of the format, the `bcrypt` key derivation, the `aes256-ctr` decryption
-//! of an encrypted key, and the `ssh-ed25519` or `ssh-rsa` key inside it.
+//! of an encrypted key, and the `ssh-ed25519`, `ssh-rsa` or `ecdsa-sha2-nistp*`
+//! key inside it.
 //! It also owns the signature a `publickey` attempt sends.
 //!
 //! What this module does not own: it opens no file and it reads no
@@ -21,10 +23,11 @@
 //! from it, and keeps no copy. A caller that read a passphrase from a
 //! terminal or a file wipes its own buffer.
 //!
-//! **What this build reads, and what it refuses by name.** `ssh-ed25519`
-//! and `ssh-rsa` keys, the second one signed by `zurl_ssh.rsa`. A PKCS#1
-//! PEM file that is not encrypted is read as well. `refusalFor` names
-//! every other key type and says why, so a user with an ECDSA key sees
+//! **What this build reads, and what it refuses by name.** `ssh-ed25519`,
+//! `ssh-rsa` and ECDSA keys on the curves P-256, P-384 and P-521. RSA is
+//! signed by `zurl_ssh.rsa` and ECDSA by `zurl_ssh.ecdsa`. A PKCS#1 or
+//! SEC1 PEM file that is not encrypted is read as well. `refusalFor` names
+//! every other key type and says why, so a user with a security key sees
 //! which key was found rather than a blank failure. `cipherRefusalFor` and
 //! `kdfRefusalFor` do the same for an encrypted key this build cannot
 //! open, and an encrypted PEM file is refused with `pem_encrypted_reason`.
@@ -55,6 +58,7 @@
 
 const std = @import("std");
 
+const der = @import("der.zig");
 const ecdsa = @import("ecdsa.zig");
 const hostkey = @import("hostkey.zig");
 const rsa = @import("rsa.zig");
@@ -85,7 +89,13 @@ pub const pem_rsa_begin = "-----BEGIN RSA PRIVATE KEY-----";
 /// The last line of a PKCS#1 `RSAPrivateKey` PEM file.
 pub const pem_rsa_end = "-----END RSA PRIVATE KEY-----";
 
-/// Why an encrypted PKCS#1 PEM file is refused, in words a user can act on.
+/// The first line of a SEC1 `ECPrivateKey` PEM file.
+pub const pem_ec_begin = "-----BEGIN EC PRIVATE KEY-----";
+
+/// The last line of a SEC1 `ECPrivateKey` PEM file.
+pub const pem_ec_end = "-----END EC PRIVATE KEY-----";
+
+/// Why an encrypted PKCS#1 or SEC1 PEM file is refused, in words a user can act on.
 pub const pem_encrypted_reason =
     "this PEM key is encrypted with a legacy cipher, so run `ssh-keygen -p -f <file>` to convert it";
 
@@ -127,18 +137,6 @@ pub fn refusalFor(text: []const u8) ?[]const u8 {
         .{
             .key_type = "ssh-dss",
             .reason = "DSA with a 1024 bit key is too weak, and OpenSSH removed it",
-        },
-        .{
-            .key_type = "ecdsa-sha2-nistp256",
-            .reason = "zurl signs with Ed25519 and RSA keys only",
-        },
-        .{
-            .key_type = "ecdsa-sha2-nistp384",
-            .reason = "zurl signs with Ed25519 and RSA keys only",
-        },
-        .{
-            .key_type = "ecdsa-sha2-nistp521",
-            .reason = "zurl signs with Ed25519 and RSA keys only",
         },
         .{
             .key_type = "sk-ssh-ed25519@openssh.com",
@@ -265,16 +263,16 @@ pub const ParseError = Allocator.Error || error{
     /// or the padding is not the run the format writes, or the public key
     /// inside does not match the one outside.
     PrivateKeyCorrupt,
-    /// The 32 bytes are not a point on the curve, or the private half and
+    /// The Ed25519 or ECDSA point is not valid, or the private half and
     /// the public half do not belong together.
     PrivateKeyNotCanonical,
-    /// A PKCS#1 PEM file has `Proc-Type: 4,ENCRYPTED`. `pem_encrypted_reason`
+    /// A PKCS#1 or SEC1 PEM file has `Proc-Type: 4,ENCRYPTED`. `pem_encrypted_reason`
     /// says what to run.
     PrivateKeyPemEncrypted,
     /// The RSA modulus is below 1024 bits or above 16384 bits.
     PrivateKeyRsaSizeUnsupported,
-    /// The RSA numbers parsed and do not belong together, so a signature
-    /// made with them does not verify.
+    /// The RSA numbers or the ECDSA key parsed and do not belong together, so a
+    /// signature made with them does not verify.
     PrivateKeyInconsistent,
 };
 
@@ -391,7 +389,12 @@ pub const PrivateKey = struct {
                 try w.string(hostkey.name(algorithm));
                 try w.string(signature);
             },
-            .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => return error.SignatureFailed,
+            .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => |*s| {
+                var storage: ecdsa_body_storage = undefined;
+                const body = ecdsa.sign(s, message, &storage) catch return error.SignatureFailed;
+                try w.string(hostkey.name(algorithm));
+                try w.string(body);
+            },
         }
         return w.written();
     }
@@ -435,6 +438,9 @@ pub const PrivateKey = struct {
     }
 };
 
+/// The room for the two mpints of one ECDSA signature.
+const ecdsa_body_storage = [2 * (4 + 1 + ecdsa.max_scalar_bytes)]u8;
+
 /// `PrivateKey.sign` behind the function pointer a `Signer` carries.
 ///
 /// The faults of `SignError` are names `zurl_ssh.signer.Error` already
@@ -476,13 +482,16 @@ pub fn parse(
 ) ParseError!void {
     if (text.len > max_text_bytes) return error.PrivateKeyTooLong;
 
-    const pkcs1 = std.mem.indexOf(u8, text, pem_begin) == null and
-        std.mem.indexOf(u8, text, pem_rsa_begin) != null;
+    const openssh = std.mem.indexOf(u8, text, pem_begin) != null;
+    const pkcs1 = !openssh and std.mem.indexOf(u8, text, pem_rsa_begin) != null;
+    const sec1 = !openssh and !pkcs1 and std.mem.indexOf(u8, text, pem_ec_begin) != null;
     const body = if (pkcs1)
         try findBody(text, pem_rsa_begin, pem_rsa_end)
+    else if (sec1)
+        try findBody(text, pem_ec_begin, pem_ec_end)
     else
         try findBody(text, pem_begin, pem_end);
-    if (pkcs1 and isEncryptedPem(body)) return error.PrivateKeyPemEncrypted;
+    if ((pkcs1 or sec1) and isEncryptedPem(body)) return error.PrivateKeyPemEncrypted;
 
     // The base64 body is wrapped across lines, and the whitespace is not
     // part of it. The characters are gathered first so that the decoder
@@ -508,6 +517,7 @@ pub fn parse(
     decoder.decode(container, packed_text) catch return error.PrivateKeyBase64Invalid;
 
     if (pkcs1) return parsePkcs1(out, container);
+    if (sec1) return parseSec1(out, container);
     return parseContainer(out, container, passphrase);
 }
 
@@ -537,14 +547,13 @@ pub fn parseContainer(
     const public_blob = r.string() catch return error.PrivateKeyMalformed;
     if (public_blob.len > max_public_blob_bytes) return error.PrivateKeyTooLong;
 
-    // **The key type is read before any decryption work.** A user with an
-    // ECDSA key gets the name of the key type rather than a passphrase
+    // **The key type is read before any decryption work.** A user with a
+    // security key gets the name of the key type rather than a passphrase
     // prompt for a key this build could never use.
     var public_reader: wire.Reader = .init(public_blob);
     const declared = public_reader.string() catch return error.PrivateKeyMalformed;
     const key_type = hostkey.keyTypeFromName(declared) orelse
         return error.PrivateKeyAlgorithmUnsupported;
-    if (hostkey.curveOf(key_type) != null) return error.PrivateKeyAlgorithmUnsupported;
 
     const private_section = r.string() catch return error.PrivateKeyMalformed;
     if (!r.atEnd()) return error.PrivateKeyMalformed;
@@ -649,7 +658,29 @@ fn readSection(
     if (!std.mem.eql(u8, declared, hostkey.keyTypeName(key_type))) return error.PrivateKeyCorrupt;
 
     switch (key_type) {
-        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => return error.PrivateKeyAlgorithmUnsupported,
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => {
+            const curve = hostkey.curveOf(key_type).?;
+            const curve_name = r.string() catch return error.PrivateKeyMalformed;
+            const q = r.string() catch return error.PrivateKeyMalformed;
+            const d = r.string() catch return error.PrivateKeyMalformed;
+            const comment = r.string() catch return error.PrivateKeyMalformed;
+            try checkPadding(r.rest());
+
+            // The curve name is the type's own. A file that pairs one
+            // with the other would have this build sign under a name the
+            // server never saw.
+            if (!std.mem.eql(u8, curve_name, ecdsa.curveName(curve))) return error.PrivateKeyCorrupt;
+
+            // The public blob outside the encryption must be the one
+            // these numbers give, for the reason the ed25519 case gives.
+            var blob_storage: [max_public_blob_bytes]u8 = undefined;
+            const blob = ecdsaBlob(&blob_storage, curve, q) catch return error.PrivateKeyCorrupt;
+            if (!std.mem.eql(u8, blob, public_blob)) return error.PrivateKeyCorrupt;
+
+            try loadEcdsa(out, curve, q, d);
+            setPublic(out, public_blob, comment);
+            try checkEcdsa(out);
+        },
         .ed25519 => {
             const public = r.string() catch return error.PrivateKeyMalformed;
             const secret = r.string() catch return error.PrivateKeyMalformed;
@@ -776,6 +807,56 @@ fn checkRsa(out: *PrivateKey) ParseError!void {
     };
 }
 
+/// Puts the ECDSA key of `q` and `d_mpint` into `out`. `out` is untouched
+/// when this returns an error.
+fn loadEcdsa(out: *PrivateKey, curve: ecdsa.Curve, q: []const u8, d_mpint: []const u8) ParseError!void {
+    _ = wire.mpintMagnitude(d_mpint) catch return error.PrivateKeyMalformed;
+    var sk = ecdsa.secretFromParts(curve, q, d_mpint) catch |err| return switch (err) {
+        error.PointInvalid, error.CurveMismatch => error.PrivateKeyNotCanonical,
+        else => error.PrivateKeyInconsistent,
+    };
+    defer sk.deinit();
+    out.secret = switch (curve) {
+        .p256 => .{ .ecdsa_p256 = sk },
+        .p384 => .{ .ecdsa_p384 = sk },
+        .p521 => .{ .ecdsa_p521 = sk },
+    };
+}
+
+/// Signs and verifies once with the ECDSA key in `out`. A key that does
+/// not sign is wiped and refused.
+fn checkEcdsa(out: *PrivateKey) ParseError!void {
+    const sk = switch (out.secret) {
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => |*s| s,
+        else => unreachable,
+    };
+    const message = "zurl self check";
+    var storage: ecdsa_body_storage = undefined;
+    const body = ecdsa.sign(sk, message, &storage) catch {
+        out.deinit();
+        return error.PrivateKeyInconsistent;
+    };
+    ecdsa.verify(&sk.public, message, body) catch {
+        out.deinit();
+        return error.PrivateKeyInconsistent;
+    };
+}
+
+/// Writes the public blob of an ECDSA key: the type, the curve name, and
+/// the point.
+fn ecdsaBlob(storage: []u8, curve: ecdsa.Curve, q: []const u8) wire.WriteError![]u8 {
+    var w: wire.Writer = .init(storage);
+    try w.string(ecdsa.keyTypeName(curve));
+    try w.string(ecdsa.curveName(curve));
+    try w.string(q);
+    return w.written();
+}
+
+comptime {
+    // The blob of the largest curve fits the bound the RSA keys set.
+    std.debug.assert(4 + ecdsa.keyTypeName(.p521).len + 4 + ecdsa.curveName(.p521).len + 4 + ecdsa.max_point_bytes <= max_public_blob_bytes);
+}
+
 /// Checks the padding run the format writes at the end of the section.
 ///
 /// The bytes are 1, 2, 3, and so on, up to the cipher's block size. A run
@@ -812,45 +893,10 @@ fn isEncryptedPem(body: []const u8) bool {
     return false;
 }
 
-/// Reads one DER element of a PKCS#1 `RSAPrivateKey`, RFC 8017 appendix
-/// A.1.2. Only definite lengths in the shortest form are read, and only the
-/// two tags the structure holds.
-const Der = struct {
-    bytes: []const u8,
-    at: usize = 0,
-
-    const tag_integer = 0x02;
-    const tag_sequence = 0x30;
-
-    fn atEnd(d: *const Der) bool {
-        return d.at == d.bytes.len;
-    }
-
-    /// The content of the next element, which must have `tag`.
-    fn element(d: *Der, tag: u8) ParseError![]const u8 {
-        if (d.bytes.len - d.at < 2) return error.PrivateKeyMalformed;
-        if (d.bytes[d.at] != tag) return error.PrivateKeyMalformed;
-        const first = d.bytes[d.at + 1];
-        d.at += 2;
-        var len: usize = first;
-        if (first >= 0x80) {
-            // 0x80 is the indefinite form, which DER does not have.
-            const count: usize = first & 0x7f;
-            if (count == 0 or count > 2) return error.PrivateKeyMalformed;
-            if (d.bytes.len - d.at < count) return error.PrivateKeyMalformed;
-            len = 0;
-            for (d.bytes[d.at..][0..count]) |byte| len = (len << 8) | byte;
-            d.at += count;
-            // The shortest form: a long form for a number under 128, or
-            // with a leading zero byte, is not DER.
-            if (len < 0x80 or (count == 2 and len < 0x100)) return error.PrivateKeyMalformed;
-        }
-        if (d.bytes.len - d.at < len) return error.PrivateKeyMalformed;
-        const content = d.bytes[d.at..][0..len];
-        d.at += len;
-        return content;
-    }
-};
+/// The content of the next DER element, which must have `tag`.
+fn element(d: *der.Reader, tag: u8) ParseError![]const u8 {
+    return d.element(tag) catch error.PrivateKeyMalformed;
+}
 
 /// Writes `ssh-rsa`, e, n, which is the public blob of a PKCS#1 key.
 fn writePkcs1Blob(w: *wire.Writer, e: []const u8, n: []const u8) wire.WriteError!void {
@@ -861,22 +907,22 @@ fn writePkcs1Blob(w: *wire.Writer, e: []const u8, n: []const u8) wire.WriteError
 
 /// Reads a PKCS#1 `RSAPrivateKey`, once the PEM wrapper and the base64
 /// are off. `der` is read and never written, and the caller wipes it.
-fn parsePkcs1(out: *PrivateKey, der: []const u8) ParseError!void {
-    var outer: Der = .{ .bytes = der };
-    const body = try outer.element(Der.tag_sequence);
+fn parsePkcs1(out: *PrivateKey, bytes: []const u8) ParseError!void {
+    var outer: der.Reader = .{ .bytes = bytes };
+    const body = try element(&outer, der.tag_sequence);
     if (!outer.atEnd()) return error.PrivateKeyMalformed;
 
-    var d: Der = .{ .bytes = body };
-    const version = try d.element(Der.tag_integer);
+    var d: der.Reader = .{ .bytes = body };
+    const version = try element(&d, der.tag_integer);
     // Version 1 is the multi prime form, which no RSA key from
     // `ssh-keygen` has.
     if (version.len != 1 or version[0] != 0) return error.PrivateKeyMalformed;
-    const n = try d.element(Der.tag_integer);
-    const e = try d.element(Der.tag_integer);
-    const private_exponent = try d.element(Der.tag_integer);
+    const n = try element(&d, der.tag_integer);
+    const e = try element(&d, der.tag_integer);
+    const private_exponent = try element(&d, der.tag_integer);
     // p, q, dp, dq and qinv. They are not used, and each must still be
     // a number.
-    for (0..5) |_| _ = try magnitudeOf(try d.element(Der.tag_integer));
+    for (0..5) |_| _ = try magnitudeOf(try element(&d, der.tag_integer));
     if (!d.atEnd()) return error.PrivateKeyMalformed;
 
     try loadRsa(out, n, e, private_exponent);
@@ -892,6 +938,72 @@ fn parsePkcs1(out: *PrivateKey, der: []const u8) ParseError!void {
     out.comment_len = 0;
     out.comment_truncated = false;
     try checkRsa(out);
+}
+
+/// The OID of each curve, as the content bytes of a DER `OBJECT IDENTIFIER`.
+fn curveOfOid(oid: []const u8) ?ecdsa.Curve {
+    const table = [_]struct { oid: []const u8, curve: ecdsa.Curve }{
+        .{ .oid = "\x2a\x86\x48\xce\x3d\x03\x01\x07", .curve = .p256 },
+        .{ .oid = "\x2b\x81\x04\x00\x22", .curve = .p384 },
+        .{ .oid = "\x2b\x81\x04\x00\x23", .curve = .p521 },
+    };
+    for (table) |row| {
+        if (std.mem.eql(u8, oid, row.oid)) return row.curve;
+    }
+    return null;
+}
+
+/// Reads a SEC1 `ECPrivateKey`, RFC 5915, once the PEM wrapper and the
+/// base64 are off. `bytes` is read and never written, and the caller wipes
+/// it.
+///
+/// The curve and the public point are both required. OpenSSH writes them,
+/// and a key without the point cannot pass the self check.
+fn parseSec1(out: *PrivateKey, bytes: []const u8) ParseError!void {
+    var outer: der.Reader = .{ .bytes = bytes };
+    const body = try element(&outer, der.tag_sequence);
+    if (!outer.atEnd()) return error.PrivateKeyMalformed;
+
+    var d: der.Reader = .{ .bytes = body };
+    const version = try element(&d, der.tag_integer);
+    if (version.len != 1 or version[0] != 1) return error.PrivateKeyMalformed;
+    const private = try element(&d, der.tag_octet_string);
+
+    var parameters: der.Reader = .{ .bytes = try element(&d, der.tag_context_0) };
+    const oid = try element(&parameters, der.tag_oid);
+    if (!parameters.atEnd()) return error.PrivateKeyMalformed;
+    const curve = curveOfOid(oid) orelse return error.PrivateKeyAlgorithmUnsupported;
+
+    var public: der.Reader = .{ .bytes = try element(&d, der.tag_context_1) };
+    const q = public.bitString() catch return error.PrivateKeyMalformed;
+    if (!public.atEnd() or !d.atEnd()) return error.PrivateKeyMalformed;
+
+    // OpenSSL before 1.1.0 dropped the leading zero bytes of the scalar.
+    if (private.len == 0 or private.len > ecdsa.scalarBytes(curve)) return error.PrivateKeyMalformed;
+
+    // The scalar becomes an `mpint` for `ecdsa`: no leading zero bytes,
+    // and one sign byte when the top bit is set.
+    var mpint: [1 + ecdsa.max_scalar_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &mpint);
+    const magnitude = std.mem.trimStart(u8, private, "\x00");
+    var len: usize = 0;
+    if (magnitude.len != 0 and magnitude[0] >= 0x80) {
+        mpint[0] = 0;
+        len = 1;
+    }
+    @memcpy(mpint[len..][0..magnitude.len], magnitude);
+    len += magnitude.len;
+
+    try loadEcdsa(out, curve, q, mpint[0..len]);
+
+    const blob = ecdsaBlob(&out.public_blob_storage, curve, q) catch {
+        out.deinit();
+        return error.PrivateKeyTooLong;
+    };
+    out.public_blob_len = blob.len;
+    out.comment_len = 0;
+    out.comment_truncated = false;
+    try checkEcdsa(out);
 }
 
 /// How many base64 characters `body` holds.
@@ -921,6 +1033,7 @@ fn isSpace(byte: u8) bool {
 }
 
 const testing = std.testing;
+const ecdsa_fixtures = @import("ecdsa_key_fixtures.zig");
 
 /// An `ssh-ed25519` key `ssh-keygen -t ed25519 -N ""` wrote, with no
 /// passphrase.
@@ -986,20 +1099,12 @@ pub const test_rsa_key = @import("privatekey_fixtures.zig").rsa_2048;
 /// The public blob of `test_rsa_key`, in base64.
 pub const test_rsa_public_base64 = @import("privatekey_fixtures.zig").rsa_2048_public_base64;
 
-/// An ECDSA key `ssh-keygen -t ecdsa` wrote, whole. This build refuses it
-/// by name.
-pub const test_ecdsa_key =
-    \\-----BEGIN OPENSSH PRIVATE KEY-----
-    \\b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS
-    \\1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQSxhJiAePhEraNOsXvp2AP26frnqY7J
-    \\zsCz4vqTg/mZDkH0csVJ9IFK2/pu0JPiZpwGUyGQDfJ63C+4sGnU2P8tAAAAqDZRAkg2UQ
-    \\JIAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLGEmIB4+ESto06x
-    \\e+nYA/bp+uepjsnOwLPi+pOD+ZkOQfRyxUn0gUrb+m7Qk+JmnAZTIZAN8nrcL7iwadTY/y
-    \\0AAAAhAOzqMhKoPkZg/r+PhUvWH3pbdmd1kwVQASRe9QB+JfSiAAAAD2VjZHNhQHp1cmwu
-    \\dGVzdA==
-    \\-----END OPENSSH PRIVATE KEY-----
-    \\
-;
+/// A P-256 key `ssh-keygen` wrote, with no passphrase.
+pub const test_ecdsa_key = ecdsa_fixtures.plain_256;
+
+/// A key of a type this build cannot sign with, so the refusal of a key
+/// by name has a file to run on.
+pub const test_unsupported_key = ecdsa_fixtures.dss;
 
 /// The public key blob `test_plain_public_base64` holds, as bytes.
 fn decodePublicBlob(out: []u8, text: []const u8) ![]u8 {
@@ -1073,11 +1178,11 @@ test "the round count comes out of the file and is never assumed" {
     try testing.expectEqualStrings("rounds8@zurl.test", key.comment());
 }
 
-test "an ECDSA key is refused by name before any other work" {
+test "a key of a type this build cannot sign with is refused by name before any other work" {
     var key: PrivateKey = undefined;
     try testing.expectError(
         error.PrivateKeyAlgorithmUnsupported,
-        parse(&key, testing.allocator, test_ecdsa_key, null),
+        parse(&key, testing.allocator, test_unsupported_key, null),
     );
 }
 
@@ -1133,7 +1238,7 @@ test "a file that is not an openssh key is refused and never guessed at" {
     // A PEM key of another kind.
     try testing.expectError(
         error.PrivateKeyNotOpenSsh,
-        parse(&key, gpa, "-----BEGIN EC PRIVATE KEY-----\nMII=\n-----END EC PRIVATE KEY-----\n", null),
+        parse(&key, gpa, "-----BEGIN PRIVATE KEY-----\nMII=\n-----END PRIVATE KEY-----\n", null),
     );
     // The right first line and no last line.
     try testing.expectError(
@@ -1632,7 +1737,12 @@ test "a key signs only with the algorithms of its own type" {
 
 /// The DER of `fixtures.rsa_pem`, into `storage`.
 fn pemDer(storage: []u8) ![]u8 {
-    const body = try findBody(fixtures.rsa_pem, pem_rsa_begin, pem_rsa_end);
+    return pemBytes(storage, fixtures.rsa_pem, pem_rsa_begin, pem_rsa_end);
+}
+
+/// The bytes under the base64 of a PEM file, into `storage`.
+fn pemBytes(storage: []u8, file: []const u8, begin: []const u8, end: []const u8) ![]u8 {
+    const body = try findBody(file, begin, end);
     var text: [4096]u8 = undefined;
     var at: usize = 0;
     for (body) |byte| {
@@ -1649,111 +1759,338 @@ fn pemDer(storage: []u8) ![]u8 {
 test "a pkcs1 structure that is not definite length der is refused" {
     var storage: [2048]u8 = undefined;
     defer std.crypto.secureZero(u8, &storage);
-    const der = try pemDer(&storage);
+    const bytes = try pemDer(&storage);
     var key: PrivateKey = undefined;
 
     // The control: the file as it is.
-    try parsePkcs1(&key, der);
+    try parsePkcs1(&key, bytes);
     key.deinit();
 
     // The layout this test edits: SEQUENCE with a two byte length,
     // INTEGER 0, and then the INTEGER of n, whose content starts with the
     // sign byte.
-    try testing.expectEqualSlices(u8, &.{ 0x30, 0x82 }, der[0..2]);
-    try testing.expectEqualSlices(u8, &.{ 0x02, 0x01, 0x00, 0x02, 0x82 }, der[4..9]);
-    try testing.expectEqual(@as(u8, 0), der[11]);
-    try testing.expect(der[12] >= 0x80);
+    try testing.expectEqualSlices(u8, &.{ 0x30, 0x82 }, bytes[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 0x02, 0x01, 0x00, 0x02, 0x82 }, bytes[4..9]);
+    try testing.expectEqual(@as(u8, 0), bytes[11]);
+    try testing.expect(bytes[12] >= 0x80);
 
     var edit: [2048]u8 = undefined;
     defer std.crypto.secureZero(u8, &edit);
 
-    @memcpy(edit[0..der.len], der);
+    @memcpy(edit[0..bytes.len], bytes);
     edit[1] = 0x80;
-    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0..der.len]));
+    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0..bytes.len]));
 
-    @memcpy(edit[0..der.len], der);
+    @memcpy(edit[0..bytes.len], bytes);
     edit[6] = 1;
-    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0..der.len]));
+    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0..bytes.len]));
 
-    @memcpy(edit[0..der.len], der);
-    edit[der.len] = 0;
-    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0 .. der.len + 1]));
+    @memcpy(edit[0..bytes.len], bytes);
+    edit[bytes.len] = 0;
+    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0 .. bytes.len + 1]));
 
-    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, der[0 .. der.len - 1]));
+    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, bytes[0 .. bytes.len - 1]));
 
     // A leading zero byte that the number does not need.
-    @memcpy(edit[0..der.len], der);
+    @memcpy(edit[0..bytes.len], bytes);
     edit[12] = 0x01;
-    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0..der.len]));
+    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0..bytes.len]));
 
     // A negative n.
-    @memcpy(edit[0..der.len], der);
+    @memcpy(edit[0..bytes.len], bytes);
     edit[11] = 0x80;
-    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0..der.len]));
+    try testing.expectError(error.PrivateKeyMalformed, parsePkcs1(&key, edit[0..bytes.len]));
 }
 
 test "a pkcs1 key whose d changed by one bit fails the self check" {
     var storage: [2048]u8 = undefined;
     defer std.crypto.secureZero(u8, &storage);
-    const der = try pemDer(&storage);
+    const bytes = try pemDer(&storage);
 
     // d follows n and e. n is 0x0101 bytes after a four byte header at
     // offset 7, and e is a three byte number.
     const d_header = 7 + 4 + 0x101 + (2 + 3);
-    try testing.expectEqualSlices(u8, &.{ 0x02, 0x82 }, der[d_header..][0..2]);
-    const d_end = d_header + 4 + (@as(usize, der[d_header + 2]) << 8 | der[d_header + 3]);
+    try testing.expectEqualSlices(u8, &.{ 0x02, 0x82 }, bytes[d_header..][0..2]);
+    const d_end = d_header + 4 + (@as(usize, bytes[d_header + 2]) << 8 | bytes[d_header + 3]);
     storage[d_end - 1] ^= 0x02;
 
     var key: PrivateKey = undefined;
-    try testing.expectError(error.PrivateKeyInconsistent, parsePkcs1(&key, der));
+    try testing.expectError(error.PrivateKeyInconsistent, parsePkcs1(&key, bytes));
 }
 
-test "a der length that is not definite and shortest is refused by name" {
-    var d: Der = .{ .bytes = &.{ 0x30, 0x81, 0x05, 1, 2, 3, 4, 5 } };
-    try testing.expectError(error.PrivateKeyMalformed, d.element(Der.tag_sequence));
+const CurveCase = struct {
+    key_type: hostkey.KeyType,
+    algorithm: hostkey.Algorithm,
+    plain: []const u8,
+    plain_public: []const u8,
+    encrypted: []const u8,
+    encrypted_public: []const u8,
+    pem: []const u8,
+};
 
-    d = .{ .bytes = &.{ 0x30, 0x82, 0x00, 0x05, 1, 2, 3, 4, 5 } };
-    try testing.expectError(error.PrivateKeyMalformed, d.element(Der.tag_sequence));
+const curve_cases = [_]CurveCase{
+    .{
+        .key_type = .ecdsa_p256,
+        .algorithm = .ecdsa_sha2_nistp256,
+        .plain = ecdsa_fixtures.plain_256,
+        .plain_public = ecdsa_fixtures.plain_256_public_base64,
+        .encrypted = ecdsa_fixtures.enc_256,
+        .encrypted_public = ecdsa_fixtures.enc_256_public_base64,
+        .pem = ecdsa_fixtures.pem_256,
+    },
+    .{
+        .key_type = .ecdsa_p384,
+        .algorithm = .ecdsa_sha2_nistp384,
+        .plain = ecdsa_fixtures.plain_384,
+        .plain_public = ecdsa_fixtures.plain_384_public_base64,
+        .encrypted = ecdsa_fixtures.enc_384,
+        .encrypted_public = ecdsa_fixtures.enc_384_public_base64,
+        .pem = ecdsa_fixtures.pem_384,
+    },
+    .{
+        .key_type = .ecdsa_p521,
+        .algorithm = .ecdsa_sha2_nistp521,
+        .plain = ecdsa_fixtures.plain_521,
+        .plain_public = ecdsa_fixtures.plain_521_public_base64,
+        .encrypted = ecdsa_fixtures.enc_521,
+        .encrypted_public = ecdsa_fixtures.enc_521_public_base64,
+        .pem = ecdsa_fixtures.pem_521,
+    },
+};
 
-    d = .{ .bytes = &.{ 0x30, 0x83, 0x00, 0x01, 0x00, 0x00 } };
-    try testing.expectError(error.PrivateKeyMalformed, d.element(Der.tag_sequence));
+/// Signs with `key` and checks the signature against the public blob the
+/// key carries.
+fn expectEcdsaSignature(key: *const PrivateKey, algorithm: hostkey.Algorithm) !void {
+    var storage: [signer_seam.max_signature_bytes]u8 = undefined;
+    const message = "a message to sign";
+    const blob = try key.sign(algorithm, message, &storage);
+    var r: wire.Reader = .init(blob);
+    try testing.expectEqualStrings(hostkey.name(algorithm), try r.string());
+    const body = try r.string();
+    try testing.expect(r.atEnd());
 
-    d = .{ .bytes = &.{ 0x30, 0x80, 0x00, 0x00 } };
-    try testing.expectError(error.PrivateKeyMalformed, d.element(Der.tag_sequence));
-
-    // The control: the same lengths in the shortest form.
-    d = .{ .bytes = &.{ 0x30, 0x03, 1, 2, 3 } };
-    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, try d.element(Der.tag_sequence));
-    var long: [3 + 0x80]u8 = undefined;
-    long[0..3].* = .{ 0x30, 0x81, 0x80 };
-    @memset(long[3..], 7);
-    d = .{ .bytes = &long };
-    try testing.expectEqual(@as(usize, 0x80), (try d.element(Der.tag_sequence)).len);
+    var blob_reader: wire.Reader = .init(key.publicBlob());
+    const type_name = try blob_reader.string();
+    const curve_name = try blob_reader.string();
+    const q = try blob_reader.string();
+    try testing.expect(blob_reader.atEnd());
+    const curve = hostkey.curveOf(hostkey.keyTypeOf(algorithm)).?;
+    try testing.expectEqualStrings(ecdsa.keyTypeName(curve), type_name);
+    const public = try ecdsa.parsePublic(curve, curve_name, q);
+    try ecdsa.verify(&public, message, body);
 }
 
-/// An encrypted ECDSA key, made with
-/// `ssh-keygen -q -t ecdsa -b 256 -N pass -a 2 -C enc@zurl.test -f enc`.
-const test_ecdsa_encrypted_key =
-    \\-----BEGIN OPENSSH PRIVATE KEY-----
-    \\b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABC5DrqSjd
-    \\U3qFAfz9w1cTehAAAAAgAAAAEAAABoAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlz
-    \\dHAyNTYAAABBBAFncOOMQjFqvB09ZevD9Ay+i7uOdjJbAEQTs5UvylSCnRFGZLzg8H/VbP
-    \\v1M8PKZg7Xxk7RyGS3nzeAtz1nmCAAAACwAcQ+TAr/lYAFbj7Yoxp00gFLYu45sTpFNtOE
-    \\B//uQEkzmcgDEjRF3sov1YQzmRKjkPs23pjLQmMVopznlagrrM++2wfnt1hoDHzfhFclWg
-    \\HydIdaSTgF9MOcJgMP+/tdPyXwhj9xgvpyNBMDdozxn32N4tTvn6JvnnbGP42dSg18+VlG
-    \\AePebV+1Bn4YCK0ZhCB/K59wvfFNGC3L9Kl5Cjojrjqs+Aect1MLBaLvplA=
-    \\-----END OPENSSH PRIVATE KEY-----
-    \\
-;
+fn expectPublicBase64(key: *const PrivateKey, base64: []const u8) !void {
+    var storage: [256]u8 = undefined;
+    const decoder = std.base64.standard.Decoder;
+    const blob = storage[0..try decoder.calcSizeForSlice(base64)];
+    try decoder.decode(blob, base64);
+    try testing.expectEqualSlices(u8, blob, key.publicBlob());
+}
 
-test "an encrypted ECDSA key is refused by name before any passphrase work" {
+test "an openssh ecdsa key of each curve reads and signs" {
+    for (curve_cases) |c| {
+        var key: PrivateKey = undefined;
+        try parse(&key, testing.allocator, c.plain, null);
+        defer key.deinit();
+        try testing.expectEqual(c.key_type, key.keyType());
+        try expectPublicBase64(&key, c.plain_public);
+        try expectEcdsaSignature(&key, c.algorithm);
+    }
+}
+
+test "an encrypted openssh ecdsa key of each curve reads with the passphrase only" {
+    for (curve_cases) |c| {
+        var key: PrivateKey = undefined;
+        try parse(&key, testing.allocator, c.encrypted, "pass");
+        defer key.deinit();
+        try expectPublicBase64(&key, c.encrypted_public);
+        try expectEcdsaSignature(&key, c.algorithm);
+
+        var other: PrivateKey = undefined;
+        try testing.expectError(error.PrivateKeyPassphraseWrong, parse(&other, testing.allocator, c.encrypted, "wrong"));
+        try testing.expectError(error.PrivateKeyPassphraseRequired, parse(&other, testing.allocator, c.encrypted, null));
+    }
+}
+
+test "a sec1 pem key of each curve gives the public blob of the openssh form" {
+    for (curve_cases) |c| {
+        var key: PrivateKey = undefined;
+        try parse(&key, testing.allocator, c.pem, null);
+        defer key.deinit();
+        try testing.expectEqual(c.key_type, key.keyType());
+        try expectPublicBase64(&key, c.plain_public);
+        try testing.expectEqual(@as(usize, 0), key.comment().len);
+        try expectEcdsaSignature(&key, c.algorithm);
+    }
+}
+
+test "an encrypted sec1 pem key is refused by name" {
     var key: PrivateKey = undefined;
     try testing.expectError(
-        error.PrivateKeyAlgorithmUnsupported,
-        parse(&key, testing.allocator, test_ecdsa_encrypted_key, null),
+        error.PrivateKeyPemEncrypted,
+        parse(&key, testing.allocator, ecdsa_fixtures.pem_256_encrypted, null),
     );
     try testing.expectError(
-        error.PrivateKeyAlgorithmUnsupported,
-        parse(&key, testing.allocator, test_ecdsa_encrypted_key, "wrong"),
+        error.PrivateKeyPemEncrypted,
+        parse(&key, testing.allocator, ecdsa_fixtures.pem_256_encrypted, "passw"),
     );
+}
+
+/// The SEC1 DER of the P-256 fixture. The layout is SEQUENCE, INTEGER 1,
+/// OCTET STRING of 32 bytes, `[0]` with the OID, and `[1]` with the point.
+fn sec1Der(storage: []u8) ![]u8 {
+    const bytes = try pemBytes(storage, ecdsa_fixtures.pem_256, pem_ec_begin, pem_ec_end);
+    try testing.expectEqual(@as(usize, 121), bytes.len);
+    try testing.expectEqualSlices(u8, &.{ 0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20 }, bytes[0..7]);
+    try testing.expectEqualSlices(u8, &.{ 0xa0, 0x0a, 0x06, 0x08 }, bytes[39..43]);
+    try testing.expectEqualSlices(u8, &.{ 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04 }, bytes[51..57]);
+    return bytes;
+}
+
+test "a sec1 structure that is wrong in one field is refused by name" {
+    var storage: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &storage);
+    const bytes = try sec1Der(&storage);
+    var key: PrivateKey = undefined;
+
+    // The control: the file as it is.
+    try parseSec1(&key, bytes);
+    key.deinit();
+
+    var edit: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &edit);
+
+    // Version 2.
+    @memcpy(edit[0..bytes.len], bytes);
+    edit[4] = 2;
+    try testing.expectError(error.PrivateKeyMalformed, parseSec1(&key, edit[0..bytes.len]));
+
+    // A curve this build has no OID for. The last byte of the OID of
+    // P-256 is 7, and 8 is not a curve.
+    @memcpy(edit[0..bytes.len], bytes);
+    edit[50] = 0x08;
+    try testing.expectError(error.PrivateKeyAlgorithmUnsupported, parseSec1(&key, edit[0..bytes.len]));
+
+    // No `[1]` and no point. The outer length goes down by 70.
+    @memcpy(edit[0..bytes.len], bytes);
+    edit[1] = 0x77 - 70;
+    try testing.expectError(error.PrivateKeyMalformed, parseSec1(&key, edit[0..51]));
+
+    // No `[0]` and no curve.
+    @memcpy(edit[0..39], bytes[0..39]);
+    @memcpy(edit[39 .. bytes.len - 12], bytes[51..]);
+    edit[1] = 0x77 - 12;
+    try testing.expectError(error.PrivateKeyMalformed, parseSec1(&key, edit[0 .. bytes.len - 12]));
+
+    // A scalar of the wrong width.
+    @memcpy(edit[0..bytes.len], bytes);
+    edit[6] = 0x1f;
+    try testing.expectError(error.PrivateKeyMalformed, parseSec1(&key, edit[0..bytes.len]));
+
+    // Bytes behind the structure.
+    @memcpy(edit[0..bytes.len], bytes);
+    edit[bytes.len] = 0;
+    try testing.expectError(error.PrivateKeyMalformed, parseSec1(&key, edit[0 .. bytes.len + 1]));
+
+    // A point that is not on the curve.
+    @memcpy(edit[0..bytes.len], bytes);
+    edit[bytes.len - 1] ^= 1;
+    try testing.expectError(error.PrivateKeyNotCanonical, parseSec1(&key, edit[0..bytes.len]));
+
+    // A scalar that does not give the point.
+    @memcpy(edit[0..bytes.len], bytes);
+    edit[38] ^= 1;
+    try testing.expectError(error.PrivateKeyInconsistent, parseSec1(&key, edit[0..bytes.len]));
+}
+
+test "an openssh ecdsa container whose curve name or point is wrong is refused" {
+    var storage: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &storage);
+    const container = try pemBytes(&storage, ecdsa_fixtures.plain_256, pem_begin, pem_end);
+    var key: PrivateKey = undefined;
+    var copy: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &copy);
+
+    // The control.
+    @memcpy(copy[0..container.len], container);
+    try parseContainer(&key, copy[0..container.len], null);
+    key.deinit();
+
+    // The curve name in the private section, which is the last one.
+    @memcpy(copy[0..container.len], container);
+    const curve_at = std.mem.lastIndexOf(u8, container, "nistp256").?;
+    @memcpy(copy[curve_at..][0..8], "nistp384");
+    try testing.expectError(error.PrivateKeyCorrupt, parseContainer(&key, copy[0..container.len], null));
+
+    // The curve name in the public blob, which the section must match.
+    @memcpy(copy[0..container.len], container);
+    const blob_curve_at = std.mem.indexOf(u8, container, "\x00\x00\x00\x08nistp256").? + 4;
+    @memcpy(copy[blob_curve_at..][0..8], "nistp384");
+    try testing.expectError(error.PrivateKeyCorrupt, parseContainer(&key, copy[0..container.len], null));
+
+    // A point in the section that is not the one in the public blob.
+    @memcpy(copy[0..container.len], container);
+    const q_at = std.mem.lastIndexOf(u8, container, "\x00\x00\x00\x41\x04").? + 4;
+    copy[q_at + 64] ^= 1;
+    try testing.expectError(error.PrivateKeyCorrupt, parseContainer(&key, copy[0..container.len], null));
+
+    // A private scalar that does not give the point.
+    @memcpy(copy[0..container.len], container);
+    const d_len = std.mem.readInt(u32, container[q_at + 65 ..][0..4], .big);
+    copy[q_at + 65 + 4 + d_len - 1] ^= 1;
+    try testing.expectError(error.PrivateKeyInconsistent, parseContainer(&key, copy[0..container.len], null));
+}
+
+test "deinit leaves no ecdsa key material behind" {
+    var key: PrivateKey = undefined;
+    try parse(&key, testing.allocator, ecdsa_fixtures.plain_521, null);
+    key.deinit();
+    for (key.secret.ecdsa_p521.d) |byte| try testing.expectEqual(@as(u8, 0), byte);
+    try testing.expectEqual(@as(usize, 0), key.public_blob_len);
+}
+
+test "an ecdsa key signs only with the algorithm of its own curve" {
+    var key: PrivateKey = undefined;
+    try parse(&key, testing.allocator, ecdsa_fixtures.plain_384, null);
+    defer key.deinit();
+    var storage: [signer_seam.max_signature_bytes]u8 = undefined;
+    const s = key.signer();
+    try testing.expectEqual(hostkey.KeyType.ecdsa_p384, s.key_type);
+    for ([_]hostkey.Algorithm{ .ecdsa_sha2_nistp256, .ecdsa_sha2_nistp521, .ssh_ed25519, .rsa_sha2_512 }) |wrong| {
+        try testing.expectError(error.SignatureFailed, s.sign(s.ctx, wrong, "a message", &storage));
+    }
+    _ = try s.sign(s.ctx, .ecdsa_sha2_nistp384, "a message", &storage);
+}
+
+test "a sec1 scalar with its leading zero byte dropped reads and signs" {
+    var storage: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &storage);
+    const bytes = try pemBytes(&storage, ecdsa_fixtures.pem_521_leading_zero, pem_ec_begin, pem_ec_end);
+    try testing.expectEqualSlices(u8, &.{ 0x30, 0x81, 0xdc, 0x02, 0x01, 0x01, 0x04, 0x42, 0x00 }, bytes[0..9]);
+
+    var full: PrivateKey = undefined;
+    try parseSec1(&full, bytes);
+    defer full.deinit();
+
+    // The same key with the scalar one byte shorter.
+    var short: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &short);
+    @memcpy(short[0..8], bytes[0..8]);
+    @memcpy(short[8 .. bytes.len - 1], bytes[9..]);
+    short[2] = 0xdb;
+    short[7] = 0x41;
+    var key: PrivateKey = undefined;
+    try parseSec1(&key, short[0 .. bytes.len - 1]);
+    defer key.deinit();
+    try testing.expectEqualSlices(u8, full.publicBlob(), key.publicBlob());
+    try expectEcdsaSignature(&key, .ecdsa_sha2_nistp521);
+
+    // An empty scalar and one longer than the curve are refused.
+    short[7] = 0x00;
+    var tight: [512]u8 = undefined;
+    @memcpy(tight[0..8], short[0..8]);
+    @memcpy(tight[8..][0 .. bytes.len - 1 - 8 - 0x41], short[8 + 0x41 .. bytes.len - 1]);
+    tight[2] = 0xdb - 0x41;
+    try testing.expectError(error.PrivateKeyMalformed, parseSec1(&key, tight[0 .. bytes.len - 1 - 0x41]));
 }

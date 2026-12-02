@@ -20,8 +20,8 @@
 //! the first one that opens wins.
 //!
 //! **A key type this build cannot sign with is still opened and still
-//! named.** `id_ecdsa` and `id_dsa` are in the default list on purpose. A
-//! user with only an ECDSA key gets `PrivateKeyAlgorithmUnsupported` and
+//! named.** `id_dsa` is in the default list on purpose. A
+//! user with only a DSA key gets `PrivateKeyAlgorithmUnsupported` and
 //! the reason `zurl_ssh.privatekey.refusalFor` holds, which is a better
 //! answer than "no key found".
 //!
@@ -307,14 +307,14 @@ test "the default names are tried in order, and the first that opens wins" {
     try testing.expectEqualStrings("plain@zurl.test", key.comment());
 }
 
-test "a user with only an ECDSA key is told which key was found and why it is refused" {
-    // **This is why `id_ecdsa` is in the default list.** A search that only
+test "a user with only a key of a type this build cannot sign with is told it was found" {
+    // **This is why `id_dsa` is in the default list.** A search that only
     // named `id_ed25519` would answer "no key found" for a user whose key
     // is plainly there.
     var home: Home = undefined;
     try home.init();
     defer home.deinit();
-    try home.put("id_ecdsa", privatekey.test_ecdsa_key);
+    try home.put("id_dsa", privatekey.test_unsupported_key);
 
     var path_storage: [max_path_bytes]u8 = undefined;
     var key: privatekey.PrivateKey = undefined;

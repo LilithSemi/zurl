@@ -833,7 +833,7 @@ fn reportClient(
             error.AuthenticationFailed, error.NoUsableAuthMethod => fail(d, error.LoginDenied, &.{
                 "the ssh server refused the credential from ",
                 source.describe(),
-                ". zurl signs with an ed25519 or RSA key under ~/.ssh and sends a password, and the server named what it takes",
+                ". zurl signs with an ed25519, ECDSA or RSA key under ~/.ssh and sends a password, and the server named what it takes",
             }),
             error.PrivateKeyPassphraseWrong => fail(d, error.LoginDenied, &.{
                 "the private key needs a passphrase, and zurl has no way to ask for one",

@@ -433,9 +433,10 @@ fn signerAt(a: *const Authenticator, index: usize) Signer {
 
 /// Picks the signature algorithm for one key, or null to skip the key.
 ///
-/// An ed25519 key has one algorithm. An RSA key takes `rsa-sha2-512` or
-/// `rsa-sha2-256`, whichever the server lists, and `rsa-sha2-512` when the
-/// server sent no list. `ssh-rsa` is never an answer.
+/// An ed25519 key has one algorithm. An ECDSA key also has one, which its
+/// curve gives, and the server list does not change it. An RSA key takes
+/// `rsa-sha2-512` or `rsa-sha2-256`, whichever the server lists, and
+/// `rsa-sha2-512` when the server sent no list. `ssh-rsa` is never an answer.
 pub fn chooseAlgorithm(key_type: hostkey.KeyType, server_sig_algs: ?wire.NameList) ?hostkey.Algorithm {
     switch (key_type) {
         .ed25519 => return .ssh_ed25519,
@@ -445,7 +446,9 @@ pub fn chooseAlgorithm(key_type: hostkey.KeyType, server_sig_algs: ?wire.NameLis
             if (list.contains(hostkey.name(.rsa_sha2_256))) return .rsa_sha2_256;
             return null;
         },
-        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => return null,
+        .ecdsa_p256 => return .ecdsa_sha2_nistp256,
+        .ecdsa_p384 => return .ecdsa_sha2_nistp384,
+        .ecdsa_p521 => return .ecdsa_sha2_nistp521,
     }
 }
 
@@ -772,4 +775,7 @@ test "the algorithm for a key follows the server's list" {
         chooseAlgorithm(.rsa, .{ .text = "ssh-ed25519" }),
     );
     try testing.expectEqual(@as(?hostkey.Algorithm, .rsa_sha2_512), chooseAlgorithm(.rsa, none));
+    try testing.expectEqual(@as(?hostkey.Algorithm, .ecdsa_sha2_nistp256), chooseAlgorithm(.ecdsa_p256, none));
+    try testing.expectEqual(@as(?hostkey.Algorithm, .ecdsa_sha2_nistp384), chooseAlgorithm(.ecdsa_p384, none));
+    try testing.expectEqual(@as(?hostkey.Algorithm, .ecdsa_sha2_nistp521), chooseAlgorithm(.ecdsa_p521, .{ .text = "ssh-ed25519" }));
 }

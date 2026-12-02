@@ -23,9 +23,9 @@
 //!
 //! RSA host keys are verified with `zurl_ssh.rsa`, under `rsa-sha2-512`
 //! and `rsa-sha2-256`. The SHA-1 `ssh-rsa` signature is refused by name,
-//! and `zurl_ssh.hostkey.refusalFor` says why. RSA key files are read and
-//! signed with by `zurl_ssh.privatekey`, in the `openssh-key-v1` form and
-//! in the unencrypted PKCS#1 PEM form.
+//! and `zurl_ssh.hostkey.refusalFor` says why. RSA and ECDSA key files are read
+//! and signed with by `zurl_ssh.privatekey`, in the `openssh-key-v1` form
+//! and in the unencrypted PKCS#1 and SEC1 PEM forms.
 //!
 //! `AgentClient` asks an agent for the signature. It offers Ed25519 and
 //! RSA keys.
@@ -160,6 +160,7 @@ test {
     _ = Authenticator;
     _ = userauth;
     _ = privatekey;
+    _ = @import("zurl-ssh/der.zig");
     _ = keyfile;
     _ = signer;
     _ = agent;

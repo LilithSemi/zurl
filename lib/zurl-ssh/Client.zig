@@ -189,9 +189,9 @@ key_path_len: usize,
 /// Why a default key file was passed over, or null.
 ///
 /// **A default key this build cannot read is not a fault by itself.**
-/// `keyfile.default_names` holds `id_ecdsa` and `id_dsa` on purpose, and
-/// this build signs with neither. It also holds `id_ed25519` and `id_rsa`,
-/// which may be encrypted with a passphrase no caller
+/// `keyfile.default_names` holds `id_dsa` on purpose, and
+/// this build cannot sign with it. It also holds `id_ed25519`, `id_ecdsa` and
+/// `id_rsa`, which may be encrypted with a passphrase no caller
 /// supplied. In each case the user named no key: `keyfile` picked the
 /// file because it was the first default that opened. A build that
 /// stopped there could not reach such a host at all, not even with a
@@ -613,9 +613,49 @@ test "a default id_rsa signs the login with rsa-sha2" {
     try testing.expect(client.keyPath().len != 0);
 }
 
+test "a default id_ecdsa signs the login on each curve" {
+    const ecdsa_fixtures = @import("ecdsa_key_fixtures.zig");
+    const cases = [_]struct { key: []const u8, public: []const u8 }{
+        .{ .key = ecdsa_fixtures.plain_256, .public = ecdsa_fixtures.plain_256_public_base64 },
+        .{ .key = ecdsa_fixtures.plain_384, .public = ecdsa_fixtures.plain_384_public_base64 },
+        .{ .key = ecdsa_fixtures.plain_521, .public = ecdsa_fixtures.plain_521_public_base64 },
+    };
+    for (cases) |c| {
+        var home: TestHome = undefined;
+        try home.init();
+        defer home.deinit();
+        try home.put("id_ecdsa", c.key);
+
+        const decoder = std.base64.standard.Decoder;
+        var blob_storage: [256]u8 = undefined;
+        const blob = blob_storage[0..try decoder.calcSizeForSlice(c.public)];
+        try decoder.decode(blob, c.public);
+
+        var server: test_server = undefined;
+        try server.start(.{
+            .auth = .{ .user = "alice", .public_key = blob, .methods = "publickey" },
+            .connection = .{ .service = .idle, .accept_request = "subsystem" },
+        });
+        defer server.stop();
+
+        var recorder: RecordingVerifier = .{};
+        var client: Client = undefined;
+        try client.open(testing.allocator, testing.io, .{
+            .peer = .{ .host = "127.0.0.1", .port = server.port() },
+            .verifier = recorder.verifier(),
+            .user = "alice",
+            .key_location = .{ .home = home.root() },
+        });
+        defer client.close();
+
+        try testing.expectEqual(@as(?keyfile.LoadError, null), client.key_skipped);
+        try testing.expect(client.keyPath().len != 0);
+    }
+}
+
 test "a default key this build cannot sign with is passed over and the password still logs in" {
-    // **A user whose `~/.ssh` holds only an `id_ecdsa` could not reach an
-    // SSH host at all.** `keyfile` names `id_ecdsa` on purpose, so the file
+    // **A user whose `~/.ssh` holds only an `id_dsa` could not reach an
+    // SSH host at all.** `keyfile` names `id_dsa` on purpose, so the file
     // is found; `privatekey` cannot sign with it; and that refusal used to
     // end the connection, even with a password the server takes. The user
     // asked for nothing here: they named no `--key`, and the login they
@@ -626,7 +666,7 @@ test "a default key this build cannot sign with is passed over and the password 
     var home: TestHome = undefined;
     try home.init();
     defer home.deinit();
-    try home.put("id_ecdsa", privatekey.test_ecdsa_key);
+    try home.put("id_dsa", privatekey.test_unsupported_key);
 
     var server: test_server = undefined;
     try server.start(.{
@@ -663,7 +703,7 @@ test "a key the caller named is never passed over" {
     var home: TestHome = undefined;
     try home.init();
     defer home.deinit();
-    try home.put("id_ecdsa", privatekey.test_ecdsa_key);
+    try home.put("id_dsa", privatekey.test_unsupported_key);
 
     var server: test_server = undefined;
     try server.start(.{
@@ -675,7 +715,7 @@ test "a key the caller named is never passed over" {
     var named_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const named = try std.fmt.bufPrint(
         &named_storage,
-        "{s}/{s}/id_ecdsa",
+        "{s}/{s}/id_dsa",
         .{ home.root(), keyfile.default_directory },
     );
 
@@ -699,7 +739,7 @@ test "a default key that will not parse is still a fault when the caller require
     var home: TestHome = undefined;
     try home.init();
     defer home.deinit();
-    try home.put("id_ecdsa", privatekey.test_ecdsa_key);
+    try home.put("id_dsa", privatekey.test_unsupported_key);
 
     var server: test_server = undefined;
     try server.start(.{
