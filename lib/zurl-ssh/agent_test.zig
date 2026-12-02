@@ -989,3 +989,219 @@ test "a full agent list and a named key file still fit and the file is tried" {
     );
     try testing.expectEqualStrings(key_path, client.keyPath());
 }
+
+fn tmpHome(buf: []u8, f: *const Fixture) ![]const u8 {
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}", .{&f.tmp.sub_path});
+}
+
+test "a default key file is tried after an agent key the server refuses" {
+    var f = try Fixture.start(.{ .list_rsa_first = false });
+    defer f.stop();
+    _ = try f.client.listIdentities();
+
+    var file_key: privatekey.PrivateKey = undefined;
+    try privatekey.parse(&file_key, testing.allocator, privatekey.test_plain_key, null);
+    defer file_key.deinit();
+
+    try f.tmp.dir.createDirPath(testing.io, ".ssh");
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ssh/id_ed25519",
+        .data = privatekey.test_plain_key,
+    });
+
+    var server: test_server = undefined;
+    try server.start(.{
+        .auth = .{ .user = "alice", .public_key = file_key.publicBlob(), .methods = "publickey" },
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+    defer server.stop();
+
+    var home_storage: [128]u8 = undefined;
+    var client: Client = undefined;
+    try client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "127.0.0.1", .port = server.port() },
+        .verifier = server.verifier(),
+        .user = "alice",
+        .signers = f.client.signers(),
+        .key_location = .{ .home = try tmpHome(&home_storage, &f) },
+    });
+    defer client.close();
+
+    try testing.expectEqual(@as(u64, 2), client.authenticator.counters.public_key_keys_tried);
+    try testing.expectEqual(@as(u64, 1), f.client.counters.sign_requests);
+    try testing.expect(client.keyPath().len != 0);
+}
+
+test "a home with no key files leaves the agent to sign" {
+    var f = try Fixture.start(.{ .list_rsa_first = false });
+    defer f.stop();
+    _ = try f.client.listIdentities();
+
+    var server: test_server = undefined;
+    try server.start(.{
+        .auth = .{ .user = "alice", .public_key = f.fake.keyBlob(), .methods = "publickey" },
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+    defer server.stop();
+
+    var home_storage: [128]u8 = undefined;
+    var client: Client = undefined;
+    try client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "127.0.0.1", .port = server.port() },
+        .verifier = server.verifier(),
+        .user = "alice",
+        .signers = f.client.signers(),
+        .key_location = .{ .home = try tmpHome(&home_storage, &f) },
+        .key_required = true,
+    });
+    defer client.close();
+
+    try testing.expectEqualStrings("", client.keyPath());
+    try testing.expectEqual(@as(?@import("keyfile.zig").LoadError, null), client.key_skipped);
+    try testing.expectEqual(@as(u64, 1), client.authenticator.counters.public_key_keys_tried);
+}
+
+test "an encrypted default key file with no passphrase is passed over and the agent signs" {
+    var f = try Fixture.start(.{ .list_rsa_first = false });
+    defer f.stop();
+    _ = try f.client.listIdentities();
+
+    try f.tmp.dir.createDirPath(testing.io, ".ssh");
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ssh/id_ed25519",
+        .data = privatekey.test_encrypted_key,
+    });
+
+    var server: test_server = undefined;
+    try server.start(.{
+        .auth = .{ .user = "alice", .public_key = f.fake.keyBlob(), .methods = "publickey" },
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+    defer server.stop();
+
+    var home_storage: [128]u8 = undefined;
+    var client: Client = undefined;
+    try client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "127.0.0.1", .port = server.port() },
+        .verifier = server.verifier(),
+        .user = "alice",
+        .signers = f.client.signers(),
+        .key_location = .{ .home = try tmpHome(&home_storage, &f) },
+    });
+    defer client.close();
+
+    try testing.expectEqualStrings("", client.keyPath());
+    try testing.expect(client.key_skipped != null);
+}
+
+test "signers that fill the limit leave the default key file unread" {
+    var f = try Fixture.start(.{ .list_rsa_first = false });
+    defer f.stop();
+    _ = try f.client.listIdentities();
+
+    try f.tmp.dir.createDirPath(testing.io, ".ssh");
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ssh/id_ed25519",
+        .data = privatekey.test_plain_key,
+    });
+
+    var server: test_server = undefined;
+    try server.start(.{
+        .auth = .{ .user = "alice", .public_key = f.fake.keyBlob(), .methods = "publickey" },
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+    defer server.stop();
+
+    const full: [Authenticator.max_signers]Signer = @splat(f.client.signers()[0]);
+    var home_storage: [128]u8 = undefined;
+    var client: Client = undefined;
+    try client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "127.0.0.1", .port = server.port() },
+        .verifier = server.verifier(),
+        .user = "alice",
+        .signers = &full,
+        .key_location = .{ .home = try tmpHome(&home_storage, &f) },
+    });
+    defer client.close();
+
+    try testing.expectEqualStrings("", client.keyPath());
+}
+
+/// Puts `text` in the default key file of the fixture's home and starts a
+/// server that takes the agent key.
+fn startWithDefaultFile(f: *Fixture, text: []const u8, server: *test_server) !void {
+    try f.tmp.dir.createDirPath(testing.io, ".ssh");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = ".ssh/id_ed25519", .data = text });
+    try server.start(.{
+        .auth = .{ .user = "alice", .public_key = f.fake.keyBlob(), .methods = "publickey" },
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+}
+
+fn openAgentWithHome(
+    f: *Fixture,
+    server: *test_server,
+    passphrase: ?[]const u8,
+    client: *Client,
+) Client.Error!void {
+    var home_storage: [128]u8 = undefined;
+    return client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "127.0.0.1", .port = server.port() },
+        .verifier = server.verifier(),
+        .user = "alice",
+        .signers = f.client.signers(),
+        .key_location = .{ .home = try tmpHome(&home_storage, f) },
+        .key_passphrase = passphrase,
+    });
+}
+
+test "an oversized default key file is passed over and the agent signs" {
+    var f = try Fixture.start(.{ .list_rsa_first = false });
+    defer f.stop();
+    _ = try f.client.listIdentities();
+
+    const big = try testing.allocator.alloc(u8, privatekey.max_text_bytes + 2);
+    defer testing.allocator.free(big);
+    @memset(big, 'a');
+
+    var server: test_server = undefined;
+    try startWithDefaultFile(&f, big, &server);
+    defer server.stop();
+    var client: Client = undefined;
+    try openAgentWithHome(&f, &server, null, &client);
+    defer client.close();
+    try testing.expectEqual(
+        @as(?@import("keyfile.zig").LoadError, error.KeyFileTooLong),
+        client.key_skipped,
+    );
+    try testing.expectEqualStrings("", client.keyPath());
+}
+
+test "a corrupt default key file is passed over and the agent signs" {
+    var f = try Fixture.start(.{ .list_rsa_first = false });
+    defer f.stop();
+    _ = try f.client.listIdentities();
+
+    var server: test_server = undefined;
+    try startWithDefaultFile(&f, "not a private key\n", &server);
+    defer server.stop();
+    var client: Client = undefined;
+    try openAgentWithHome(&f, &server, null, &client);
+    defer client.close();
+    try testing.expect(client.key_skipped != null);
+    try testing.expectEqualStrings("", client.keyPath());
+}
+
+test "a supplied passphrase makes a bad default key file a fault" {
+    var f = try Fixture.start(.{ .list_rsa_first = false });
+    defer f.stop();
+    _ = try f.client.listIdentities();
+
+    var server: test_server = undefined;
+    try startWithDefaultFile(&f, "not a private key\n", &server);
+    defer server.stop();
+    var client: Client = undefined;
+    const result = openAgentWithHome(&f, &server, "pw", &client);
+    client.close();
+    try testing.expectError(error.PrivateKeyNotOpenSsh, result);
+}

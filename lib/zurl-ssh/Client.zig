@@ -109,13 +109,16 @@ pub const Options = struct {
     /// process loaded, because `zurl_ssh.signer.Signer` is the one shape
     /// both answer. The caller owns the slice and it must outlive `open`.
     ///
-    /// **A caller that sets this reads a key file only when it names a
-    /// path in `key_location`.** The default search is skipped, and
-    /// `key_required` is not consulted, because the question it asks is
-    /// about a file this connection never opens. A named file is tried
-    /// after the signers.
+    /// **A caller that sets this still gets a key file, after the
+    /// signers.** A path in `key_location` names it, and a `home` there
+    /// makes the default search run, as OpenSSH does after its agent. The
+    /// default search is skipped when the signers already fill
+    /// `Authenticator.max_signers`. `key_required` is not consulted for a
+    /// default file here, because it is a second choice.
     signers: []const signer_seam.Signer = &.{},
     /// Where the private key is. See `zurl_ssh.keyfile`.
+    /// With `signers`, a `home` makes the default search run after the
+    /// signers.
     key_location: keyfile.Location = .{},
     /// The passphrase for an encrypted key, or null. **The caller owns it
     /// and wipes it.**
@@ -125,6 +128,7 @@ pub const Options = struct {
     /// False, because a server that takes a password needs no key, and a
     /// user with no key at all should not be told to make one. A key that
     /// is there and will not open is still a fault: see `keyfile`.
+    /// It is ignored for a default file that follows `signers`.
     key_required: bool = false,
     /// A cap on the dial.
     connect_timeout: Io.Timeout = .none,
@@ -316,16 +320,22 @@ pub fn open(c: *Client, gpa: std.mem.Allocator, io: Io, options: Options) Error!
     // **The key is loaded after the handshake and not before it.** A
     // passphrase that a user typed for a host whose key does not check out
     // is a passphrase spent for nothing, and the load reads a file.
-    // **Signers alone mean no key file is read.** Something else holds the
-    // keys, so a default name on this disk must not decide whether the
-    // connection starts. A path the caller named is read and tried after
-    // the signers.
+    // **Signers alone mean no key file is read.** With a `home`, the
+    // default names are read after the signers, as OpenSSH does. A default
+    // name on this disk must not decide whether the connection starts, so
+    // a missing or unusable default file is passed over there. A path the
+    // caller named is read and tried after the signers.
     //
-    // `key_required` is not consulted without a path either: it asks
+    // `key_required` is not consulted for such a second choice: it asks
     // whether a missing key file stops the connection, and a caller that
-    // brought signers is not answering that question.
+    // brought signers is not answering that question. The file is not
+    // read when the signers already fill `Authenticator.max_signers`.
     var loaded: privatekey.PrivateKey = undefined;
-    const read_key = options.signers.len == 0 or options.key_location.path != null;
+    const named = options.key_location.path != null;
+    const second_choice = options.signers.len != 0 and !named;
+    const read_key = options.signers.len == 0 or named or
+        (options.key_location.home != null and
+            options.signers.len < Authenticator.max_signers);
     if (!read_key) {
         // Nothing to load, and nothing to skip over either. `key` stays
         // null and `signers` below is what signs.
@@ -343,25 +353,29 @@ pub fn open(c: *Client, gpa: std.mem.Allocator, io: Io, options: Options) Error!
         // No key on disk is not a fault by itself: a server that takes a
         // password needs none. A key that is there and will not open is,
         // and `keyfile` keeps the two apart.
-        error.KeyFileNotFound, error.KeyHomeUnknown => if (options.key_required) return err,
+        error.KeyFileNotFound, error.KeyHomeUnknown => {
+            if (options.key_required and !second_choice) return err;
+        },
         // **A file that is plainly there and plainly wrong is still a
         // fault.** `keyfile.read` passes over a default name that is not
         // there and stops at one it cannot open, because a key with the
         // wrong permissions is a thing a user must be told about, and
         // that answer is kept here.
-        error.OutOfMemory,
-        error.KeyPathTooLong,
-        error.KeyFileUnreadable,
-        error.KeyFileTooLong,
-        => return err,
+        // A default file that follows signers is only a second choice,
+        // so there it is recorded in `key_skipped` and the login goes on.
+        error.KeyFileUnreadable, error.KeyFileTooLong => {
+            if (!second_choice) return err;
+            c.key_skipped = err;
+        },
+        error.OutOfMemory, error.KeyPathTooLong => return err,
         // Everything left is a `zurl_ssh.privatekey.ParseError`: a
         // default name that opened and that this build cannot sign with.
         // See `key_skipped` for why that is not the end of the
         // connection. A passphrase the caller supplied says the caller
         // meant to use a key, so that one is a fault as well.
         else => {
-            if (options.key_required) return err;
-            if (options.key_location.path != null) return err;
+            if (options.key_required and !second_choice) return err;
+            if (named) return err;
             if (options.key_passphrase != null) return err;
             c.key_skipped = err;
         },
