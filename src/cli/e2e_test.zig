@@ -2637,6 +2637,25 @@ test "an IPv6 zone id stays off the host line" {
     }
 }
 
+test "--resolve falls past a dead address to the live one in its list" {
+    var server: test_server.TestServer = undefined;
+    try server.start(&.{ok("reached")});
+    defer server.stop();
+
+    const port = server.port();
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://pinned.invalid:{d}/x", .{port});
+    var entry_buffer: [96]u8 = undefined;
+    const entry = try std.fmt.bufPrint(&entry_buffer, "pinned.invalid:{d}:127.0.0.2,127.0.0.1", .{port});
+
+    const result = try runZurl(&.{ "-s", "--resolve", entry, url });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    try testing.expectEqualStrings("reached", result.stdout);
+}
+
 test "a --resolve entry that does not read exits 49, which is curl's own code" {
     // Measured: `curl --resolve bogus URL` prints `Could not parse
     // CURLOPT_RESOLVE entry 'bogus'` and exits 49. No socket opens under

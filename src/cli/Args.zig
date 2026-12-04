@@ -62,6 +62,7 @@
 const std = @import("std");
 const zurl = @import("zurl");
 const zurl_core = @import("zurl-core");
+const zurl_net = @import("zurl-net");
 /// Imported for its two `blksize` bounds alone. `--tftp-blksize` is
 /// checked here, before any datagram, and the numbers that bound it belong
 /// to the package that writes the request.
@@ -3966,7 +3967,7 @@ fn appendOverride(
     try b.overrides.append(b.arena, entry);
 }
 
-/// Reads one `--resolve` argument: `[+]host:port:address`.
+/// Reads one `--resolve` argument: `[+]host:port:address[,address]...`.
 ///
 /// **Measured against curl 8.21.0.** `--resolve example.invalid:PORT:127.0.0.1`
 /// with `http://example.invalid:PORT/x` dialed 127.0.0.1 and sent
@@ -4003,19 +4004,35 @@ fn parseResolve(
         return badOverride(b, value, flag_text, fault);
     const port = std.fmt.parseInt(u16, rest[0..colon], 10) catch
         return badOverride(b, value, flag_text, fault);
-    // curl takes a list of addresses here and tries each. zurl dials one,
-    // so the first name is the one it uses and a second is refused rather
-    // than dropped without a word.
     const address = rest[colon + 1 ..];
-    if (address.len == 0 or std.mem.indexOfScalar(u8, address, ',') != null)
-        return badOverride(b, value, flag_text, fault);
+    if (address.len == 0) return badOverride(b, value, flag_text, fault);
+
+    // One address keeps the host form, so a name still works.
+    if (std.mem.indexOfScalar(u8, address, ',') == null) return .{
+        .from_host = unbracket(host),
+        .from_port = port,
+        .to_host = unbracket(address),
+        .to_port = port,
+    };
+
+    // A list is dialed with no lookup, so each entry must be an address.
+    // An empty entry is skipped, as in curl.
+    var list: std.ArrayList(std.Io.net.IpAddress) = .empty;
+    var parts = std.mem.splitScalar(u8, address, ',');
+    while (parts.next()) |part| {
+        if (part.len == 0) continue;
+        if (list.items.len == zurl_net.tcp.max_pinned_addresses)
+            return badOverride(b, value, flag_text, fault);
+        const parsed = std.Io.net.IpAddress.parse(unbracket(part), port) catch
+            return badOverride(b, value, flag_text, fault);
+        try list.append(b.arena, parsed);
+    }
+    if (list.items.len == 0) return badOverride(b, value, flag_text, fault);
 
     return .{
         .from_host = unbracket(host),
         .from_port = port,
-        // `--resolve` never moves the port. Measured: the dial went to
-        // 127.0.0.1 on the very port the url named.
-        .to_host = unbracket(address),
+        .to_addresses = list.items,
         .to_port = port,
     };
 }
@@ -9298,6 +9315,77 @@ test "--resolve and --connect-to fill options.connect_to and move the dial alone
     try testing.expectEqual(@as(usize, 0), none.options.connect_to.len);
 }
 
+test "--resolve with several addresses fills to_addresses and a single one keeps to_host" {
+    var arena = testArena();
+    defer arena.deinit();
+    var env = testEnv();
+    defer env.deinit();
+
+    const many = try parse(arena.allocator(), &.{
+        "--resolve", "example.test:8443:127.0.0.1,[::1]", "https://example.test:8443/",
+    }, &env, null);
+    try testing.expectEqual(@as(usize, 1), many.options.connect_to.len);
+    const entry = many.options.connect_to[0];
+    try testing.expectEqualStrings("example.test", entry.from_host);
+    try testing.expectEqual(@as(?u16, 8443), entry.to_port);
+    try testing.expectEqual(@as(usize, 2), entry.to_addresses.len);
+    try testing.expectEqual(
+        try std.Io.net.IpAddress.parse("127.0.0.1", 8443),
+        entry.to_addresses[0],
+    );
+    try testing.expectEqual(
+        try std.Io.net.IpAddress.parse("::1", 8443),
+        entry.to_addresses[1],
+    );
+
+    const one = try parse(arena.allocator(), &.{
+        "--resolve", "example.test:8443:127.0.0.1", "https://example.test:8443/",
+    }, &env, null);
+    try testing.expectEqual(@as(usize, 0), one.options.connect_to[0].to_addresses.len);
+    try testing.expectEqualStrings("127.0.0.1", one.options.connect_to[0].to_host);
+}
+
+test "--resolve skips an empty entry in a list and reads a plus before it" {
+    var arena = testArena();
+    defer arena.deinit();
+    var env = testEnv();
+    defer env.deinit();
+
+    const skipped = try parse(arena.allocator(), &.{
+        "--resolve", "h.test:80:127.0.0.1,,127.0.0.2,", "http://h.test/",
+    }, &env, null);
+    try testing.expectEqual(@as(usize, 2), skipped.options.connect_to[0].to_addresses.len);
+
+    const plus = try parse(arena.allocator(), &.{
+        "--resolve", "+h.test:80:127.0.0.1,127.0.0.2", "http://h.test/",
+    }, &env, null);
+    try testing.expectEqual(@as(usize, 2), plus.options.connect_to[0].to_addresses.len);
+}
+
+test "--resolve refuses a list longer than the pinned address bound" {
+    var arena = testArena();
+    defer arena.deinit();
+    var env = testEnv();
+    defer env.deinit();
+
+    const max = zurl_net.tcp.max_pinned_addresses;
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena.allocator(), "h.test:80:");
+    for (0..max) |index| {
+        if (index != 0) try text.append(arena.allocator(), ',');
+        try text.print(arena.allocator(), "10.0.0.{d}", .{index + 1});
+    }
+    const full = try parse(arena.allocator(), &.{ "--resolve", text.items, "http://h.test/" }, &env, null);
+    try testing.expectEqual(max, full.options.connect_to[0].to_addresses.len);
+
+    try text.appendSlice(arena.allocator(), ",10.0.1.1");
+    var fault: Fault = .{};
+    try testing.expectError(
+        error.InvalidHostOverride,
+        parse(arena.allocator(), &.{ "--resolve", text.items, "http://h.test/" }, &env, &fault),
+    );
+}
+
 test "a --resolve or --connect-to entry that does not read is refused before any socket" {
     var arena = testArena();
     defer arena.deinit();
@@ -9311,9 +9399,11 @@ test "a --resolve or --connect-to entry that does not read is refused before any
         "host:notaport:1.2.3.4",
         // No address behind the port.
         "host:80:",
-        // curl takes a list of addresses; zurl dials one and refuses the
-        // list rather than drop the rest without a word.
-        "host:80:1.2.3.4,5.6.7.8",
+        // A name in a list of addresses.
+        "host:80:1.2.3.4,bogus",
+        // A list with no address in it.
+        "host:80:,",
+        "host:80:,,",
         // An empty host names nothing to match.
         ":80:1.2.3.4",
         // A `-` in front removes an entry from curl's own name cache.

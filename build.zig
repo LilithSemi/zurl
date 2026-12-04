@@ -591,7 +591,7 @@ pub fn build(b: *std.Build) void {
     });
     addModuleTests(b, test_step, zurl);
 
-    addCli(b, test_step, target, optimize, core, stream, http, tls, .{
+    addCli(b, test_step, target, optimize, core, stream, http, tls, net, .{
         .file = file,
         .dict = dict,
         .gopher = gopher,
@@ -882,6 +882,7 @@ fn addCli(
     stream: *std.Build.Module,
     http: *std.Build.Module,
     tls: *std.Build.Module,
+    net: *std.Build.Module,
     protocols: Protocols,
     zurl: *std.Build.Module,
 ) void {
@@ -891,6 +892,7 @@ fn addCli(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "zurl-core", .module = core },
+            .{ .name = "zurl-net", .module = net },
             .{ .name = "zurl-stream", .module = stream },
             .{ .name = "zurl-file", .module = protocols.file },
             .{ .name = "zurl-dict", .module = protocols.dict },
@@ -931,6 +933,7 @@ fn addCli(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "zurl-core", .module = core },
+            .{ .name = "zurl-net", .module = net },
             .{ .name = "zurl-stream", .module = stream },
             .{ .name = "zurl-file", .module = protocols.file },
             .{ .name = "zurl-dict", .module = protocols.dict },
