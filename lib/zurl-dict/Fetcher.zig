@@ -210,7 +210,7 @@ pub fn open(f: *Fetcher, url: zurl_core.Url, options: Options, d: ?*Diagnostics)
     const target = zurl_net.override.dialTarget(options.connect_to, url.host, port);
     // A host that does not read and a host name no resolver can look up
     // are two faults, exit 3 and exit 6. See `zurl_net.errors.hostInit`.
-    const host = zurl_net.tcp.Host.init(target.host) catch |err| return fail(d, zurl_net.errors.hostInit(err).err, &.{
+    const host = target.tcpHost() catch |err| return fail(d, zurl_net.errors.hostInit(err).err, &.{
         target.faultPrefix(err),
         target.host,
     });
@@ -976,4 +976,23 @@ test "the dict translation carries --connect-to into this package" {
 
     // And a command line that named neither flag still dials the url.
     try testing.expectEqual(@as(usize, 0), D.translate(.{}).connect_to.len);
+}
+
+test "an entry with addresses reaches the server with no lookup of the url's name" {
+    var server: test_server.Server = undefined;
+    try server.start(&.{ "220 ready\r\n", "250 ok\r\n", "151 def\r\ntext\r\n.\r\n250 ok\r\n" });
+    defer server.stop();
+
+    var fetcher: Fetcher = .init(testing.allocator, testing.io);
+    defer fetcher.deinit();
+    const url = try parseDictUrl("dict://pinned.invalid:2628/d:x");
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    const overrides: []const zurl_net.override.HostOverride = &.{.{
+        .from_host = "pinned.invalid",
+        .to_port = server.port(),
+        .to_addresses = &list,
+    }};
+    const body = try fetcher.open(url, .{ .connect_to = overrides }, null);
+    try testing.expect(body.length > 0);
+    try testing.expectEqual(@as(usize, 1), server.connections());
 }

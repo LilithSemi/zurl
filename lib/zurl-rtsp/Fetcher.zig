@@ -463,7 +463,7 @@ pub fn open(f: *Fetcher, url: zurl_core.Url, options: Options, d: ?*Diagnostics)
     const target_peer = zurl_net.override.dialTarget(options.connect_to, url.host, port);
     // A host that does not read and a host name no resolver can look up
     // are two faults, exit 3 and exit 6. See `zurl_net.errors.hostInit`.
-    const host = zurl_net.tcp.Host.init(target_peer.host) catch |err| return fail(d, zurl_net.errors.hostInit(err).err, &.{
+    const host = target_peer.tcpHost() catch |err| return fail(d, zurl_net.errors.hostInit(err).err, &.{
         target_peer.faultPrefix(err),
         target_peer.host,
     });

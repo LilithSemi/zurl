@@ -91,6 +91,9 @@ pub const Options = struct {
     /// `SSH: did not find host 'h' in '~/.ssh/known_hosts'` and exited 60,
     /// with the socket on 127.0.0.1. The lookup used the url's name.
     dial: ?hostkey.Peer = null,
+    /// Addresses to open the socket at, in place of a lookup of `dial` or
+    /// `peer`. The host key check still uses `peer`.
+    dial_addresses: []const std.Io.net.IpAddress = &.{},
     /// **The trust decision, and it has no default.** See
     /// `zurl_ssh.knownhosts`.
     verifier: hostkey.Verifier,
@@ -265,7 +268,10 @@ pub fn open(c: *Client, gpa: std.mem.Allocator, io: Io, options: Options) Error!
     // The caller reads `dial_fault` and reports that, which is how a bad
     // url keeps exit 3 and a name no resolver can look up keeps exit 6.
     // See `zurl_net.errors.hostInit` and `zurl_sftp.reportDial`.
-    const host = zurl_net.tcp.Host.init(where.host) catch |err| {
+    const host = (if (options.dial_addresses.len != 0)
+        zurl_net.tcp.Host.pinned(options.dial_addresses)
+    else
+        zurl_net.tcp.Host.init(where.host)) catch |err| {
         c.dial_fault = zurl_net.errors.hostInit(err);
         return error.CouldNotResolveHost;
     };
@@ -800,4 +806,30 @@ test "a server that offers only the SHA-1 RSA signature leaves its reason on the
     try testing.expectEqualStrings("ssh-rsa", refusal.algorithm);
     try testing.expectEqualStrings(hostkey.refusalFor("ssh-rsa").?, refusal.reason);
     try testing.expectEqual(Phase.handshake, client.phase);
+}
+
+test "pinned addresses move the socket and the verifier still sees the url's name" {
+    var server: test_server = undefined;
+    try server.start(.{
+        .auth = .{ .accept_none = true, .methods = "none" },
+        .connection = .{ .service = .idle, .accept_request = "subsystem" },
+    });
+    defer server.stop();
+
+    var recorder: RecordingVerifier = .{};
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+
+    var client: Client = undefined;
+    try client.open(testing.allocator, testing.io, .{
+        .peer = .{ .host = "pinned.invalid", .port = 22 },
+        .dial = .{ .host = "pinned.invalid", .port = server.port() },
+        .dial_addresses = &list,
+        .verifier = recorder.verifier(),
+        .user = "alice",
+    });
+    defer client.close();
+
+    try testing.expectEqual(@as(usize, 1), recorder.calls);
+    try testing.expectEqualStrings("pinned.invalid", recorder.host());
+    try testing.expectEqual(@as(u16, 22), recorder.port);
 }

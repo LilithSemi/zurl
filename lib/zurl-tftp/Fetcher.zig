@@ -309,7 +309,12 @@ pub fn open(f: *Fetcher, url: zurl_core.Url, options: Options, d: ?*Diagnostics)
     // name at all, so the address is the whole of what an entry reaches.
     // See `zurl_net.override`.
     const target = zurl_net.override.dialTarget(options.connect_to, url.host, port);
-    const server = Io.net.IpAddress.resolve(f.io, target.host, target.port) catch
+    // A pinned list uses its first address only, as a datagram peer has no connect to fall back on.
+    const server = if (target.addresses.len != 0) pinned: {
+        var address = target.addresses[0];
+        address.setPort(target.port);
+        break :pinned address;
+    } else Io.net.IpAddress.resolve(f.io, target.host, target.port) catch
         return fail(d, error.CouldNotResolveHost, &.{ "no address for ", target.host });
 
     // The local socket takes the address family of the peer and a port the

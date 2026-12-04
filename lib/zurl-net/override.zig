@@ -43,6 +43,9 @@ pub const HostOverride = struct {
     to_host: []const u8 = "",
     /// The port to dial, or null to keep the url's own.
     to_port: ?u16 = null,
+    /// Addresses to dial in place of a lookup. Set, it wins over `to_host`.
+    /// It moves the socket only.
+    to_addresses: []const std.Io.net.IpAddress = &.{},
 
     /// Whether this entry answers for a url naming `host` on `port`.
     pub fn matches(self: HostOverride, host: []const u8, port: u16) bool {
@@ -62,6 +65,14 @@ pub const DialTarget = struct {
     /// port. False for every transfer that named no override, so the
     /// connection pool keys exactly as it did before this field existed.
     overridden: bool,
+    /// Addresses the dial uses with no lookup, or empty to resolve `host`.
+    addresses: []const std.Io.net.IpAddress = &.{},
+
+    /// The `tcp.Host` this target dials.
+    pub fn tcpHost(self: DialTarget) tcp.Host.InitError!tcp.Host {
+        if (self.addresses.len != 0) return tcp.Host.pinned(self.addresses);
+        return tcp.Host.init(self.host);
+    }
 
     /// The start of the sentence that reports a dial host which
     /// `tcp.Host.init` would not read.
@@ -107,7 +118,8 @@ pub fn dialTarget(list: []const HostOverride, host: []const u8, port: u16) DialT
         return .{
             .host = to_host,
             .port = to_port,
-            .overridden = to_port != port or !std.mem.eql(u8, to_host, host),
+            .addresses = entry.to_addresses,
+            .overridden = entry.to_addresses.len != 0 or to_port != port or !std.mem.eql(u8, to_host, host),
         };
     }
     return .{ .host = host, .port = port, .overridden = false };
@@ -223,4 +235,19 @@ test "a dial host over the length bound is not reported as text that is not a na
         moved.faultPrefix(error.HostNameTooLong),
         "--connect-to",
     ) != null);
+}
+
+test "an entry with addresses pins the dial and keeps the port rule" {
+    const list = [_]std.Io.net.IpAddress{try .parse("192.0.2.7", 0)};
+    const entries: []const HostOverride = &.{
+        .{ .from_host = "example.com", .from_port = 443, .to_addresses = &list },
+    };
+    const t = dialTarget(entries, "example.com", 443);
+    try testing.expect(t.overridden);
+    try testing.expectEqual(@as(u16, 443), t.port);
+    const host = try t.tcpHost();
+    try testing.expectEqual(@as(usize, 1), host.addresses.len);
+    const plain = dialTarget(entries, "other.com", 443);
+    try testing.expect(plain.addresses.len == 0);
+    try testing.expect((try plain.tcpHost()) == .name);
 }

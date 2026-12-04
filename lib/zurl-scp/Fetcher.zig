@@ -395,6 +395,7 @@ pub fn open(f: *Fetcher, url: zurl_core.Url, options: Options, d: ?*Diagnostics)
     client.open(f.allocator, f.io, .{
         .peer = .{ .host = url.host, .port = port },
         .dial = .{ .host = target.host, .port = target.port },
+        .dial_addresses = target.addresses,
         .verifier = checker.verifier(),
         .user = credentials.user,
         .password = if (credentials.password.len == 0) null else credentials.password,
