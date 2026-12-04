@@ -6264,6 +6264,21 @@ fn h3HandshakeMs(engine_state: *const Engine) i64 {
 /// number instead.
 const h3_handshake_default_ms: i64 = 10_000;
 
+/// Copies a pinned list into `buffer` with `port` set. A list longer than
+/// `h3_addresses_max` is refused and never cut short.
+fn pinnedForH3(
+    list: []const std.Io.net.IpAddress,
+    port: u16,
+    buffer: []std.Io.net.IpAddress,
+) engine.OpenError![]const std.Io.net.IpAddress {
+    if (list.len > h3_addresses_max) return error.CouldNotResolveHost;
+    for (buffer[0..list.len], list) |*slot, address| {
+        slot.* = address;
+        slot.setPort(port);
+    }
+    return buffer[0..list.len];
+}
+
 /// The addresses one QUIC hop may try, in the order it tries them.
 ///
 /// An address in the url is used as it stands and asks no resolver, which
@@ -6290,6 +6305,7 @@ fn resolveForH3(
             buffer[0].setPort(port);
             return buffer[0..1];
         },
+        .addresses => |list| return pinnedForH3(list, port, buffer),
         .name => |name| {
             var results: [h3_lookup_results_max]std.Io.net.HostName.LookupResult = undefined;
             var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
@@ -14888,4 +14904,18 @@ test "a zstd answer takes a window and closing the exchange gives it back" {
     try testing.expectEqual(@as(usize, 1), http_engine.pool.?.zstd_windows);
     exchange.close();
     try testing.expectEqual(@as(usize, 0), http_engine.pool.?.zstd_windows);
+}
+
+test "a pinned list over the HTTP/3 bound is refused and a list within it is used whole" {
+    var buffer: [h3_addresses_max]std.Io.net.IpAddress = undefined;
+    var list: [h3_addresses_max + 1]std.Io.net.IpAddress = undefined;
+    for (&list) |*a| a.* = try .parse("127.0.0.1", 0);
+
+    const whole = try pinnedForH3(list[0..h3_addresses_max], 443, &buffer);
+    try testing.expectEqual(h3_addresses_max, whole.len);
+    try testing.expectEqual(@as(u16, 443), whole[h3_addresses_max - 1].getPort());
+    try testing.expectError(
+        error.CouldNotResolveHost,
+        pinnedForH3(&list, 443, &buffer),
+    );
 }

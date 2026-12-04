@@ -121,7 +121,7 @@ pub const DialOptions = struct {
 /// and stopped at that check. A user read `zurl: (3) InvalidUrl: ::1` for
 /// a url that curl 8.21.0 fetches.
 ///
-/// The two members open with two different calls of `std`, and `dial` is
+/// The three members open with different calls of `std`, and `dial` is
 /// the one place that picks between them.
 pub const Host = union(enum) {
     /// A name to look up.
@@ -129,6 +129,9 @@ pub const Host = union(enum) {
     /// An address the url holds. The port inside it means nothing here.
     /// `dial` puts its own port on before it connects.
     address: std.Io.net.IpAddress,
+    /// Addresses the caller already resolved. `dial` connects to all of
+    /// them at once, keeps the first that answers, and asks no resolver.
+    addresses: []const std.Io.net.IpAddress,
 
     pub const InitError = error{
         /// The text is neither an address nor a name.
@@ -148,6 +151,12 @@ pub const Host = union(enum) {
         /// 255, and 300 characters, on `http` and on `ftp`.
         HostNameTooLong,
     };
+
+    /// An empty list or a list over `max_pinned_addresses` is `InvalidHost`.
+    pub fn pinned(list: []const std.Io.net.IpAddress) InitError!Host {
+        if (list.len == 0 or list.len > max_pinned_addresses) return error.InvalidHost;
+        return .{ .addresses = list };
+    }
 
     /// The longest name this build looks up, counted in the written form
     /// with one trailing dot removed.
@@ -449,6 +458,7 @@ fn connectTask(host: Host, io: std.Io, port: u16) TaskError!std.Io.net.Stream {
             target.setPort(port);
             return target.connect(io, .{ .mode = .stream });
         },
+        .addresses => |list| return connectAddresses(io, list, port),
     }
 }
 
@@ -461,6 +471,10 @@ fn connectTask(host: Host, io: std.Io, port: u16) TaskError!std.Io.net.Stream {
 /// `std.Io.net.HostName.connectMany` keeps with its 32 entry lookup
 /// queue.
 const addresses_per_family = 16;
+
+/// The most addresses one pinned list holds. It equals the result queue
+/// size of a dial.
+pub const max_pinned_addresses = 2 * addresses_per_family;
 
 /// The queue one lookup fills. `std.Io.net.HostName.lookup` promises not
 /// to block on a queue of 16 or more, and `std` gives it 32.
@@ -539,6 +553,51 @@ fn connectName(
             return connect_error orelse error.UnknownHostName;
         },
     }
+}
+
+/// Connects to every address in `list` on `port` at once and keeps the
+/// first stream. Every later stream is closed.
+fn connectAddresses(io: std.Io, list: []const std.Io.net.IpAddress, port: u16) ConnectError!std.Io.net.Stream {
+    var results_buffer: [max_pinned_addresses]ConnectError!std.Io.net.Stream = undefined;
+    var results: std.Io.Queue(ConnectError!std.Io.net.Stream) = .init(&results_buffer);
+
+    var all = io.async(enqueueAll, .{ io, list, port, &results });
+    defer {
+        all.cancel(io) catch {};
+        while (results.getOneUncancelable(io)) |loser| {
+            if (loser) |stream| stream.close(io) else |_| {}
+        } else |err| switch (err) {
+            error.Closed => {},
+        }
+    }
+
+    var connect_error: ?ConnectError = null;
+    while (results.getOne(io)) |result| {
+        if (result) |stream| return stream else |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => |e| connect_error = e,
+        }
+    } else |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => return connect_error orelse error.ConnectionRefused,
+    }
+}
+
+fn enqueueAll(
+    io: std.Io,
+    list: []const std.Io.net.IpAddress,
+    port: u16,
+    results: *std.Io.Queue(ConnectError!std.Io.net.Stream),
+) std.Io.Cancelable!void {
+    defer results.close(io);
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    for (list) |address| {
+        var target = address;
+        target.setPort(port);
+        group.async(io, enqueueConnection, .{ io, target, results });
+    }
+    return group.await(io);
 }
 
 /// Looks `name` up in both address families at once and dials every
@@ -658,10 +717,11 @@ fn enqueueConnection(
 
     results.putOne(io, result) catch |err| switch (err) {
         error.Canceled => |e| return e,
-        // `connectName` closes the queue only after both families have
-        // returned, and both wait for this task. The branch stays because
-        // a stream dropped here would be a leaked socket, and it is not
-        // an `unreachable`, which the build a user runs removes.
+        // `connectName` and `connectAddresses` close the queue only after
+        // every dial has returned, and each waits for this task. The
+        // branch stays because a stream dropped here would be a leaked
+        // socket, and it is not an `unreachable`, which the build a user
+        // runs removes.
         error.Closed => if (result) |stream| stream.close(io) else |_| {},
     };
 }
@@ -1509,4 +1569,29 @@ test "the bound counts characters and does not refuse an address" {
     // the address arm still comes first.
     const host = try Host.init("255.255.255.255");
     try testing.expect(host == .address);
+}
+
+test "dial to an address list connects to a live address after a dead one" {
+    const io = std.testing.io;
+    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    // The listener is on IPv4 loopback only, so `::1` on the same port
+    // refuses or is unreachable at once.
+    const list = [_]std.Io.net.IpAddress{
+        try .parse("::1", 0),
+        try .parse("127.0.0.1", 0),
+    };
+    const host = try Host.pinned(&list);
+    const stream = try dial(io, host, port, .{});
+    defer stream.close(io);
+    const peer = try peerAddress(stream);
+    try std.testing.expectEqual(port, peer.getPort());
+}
+
+test "Host.pinned refuses an empty list and a list over the bound" {
+    try std.testing.expectError(error.InvalidHost, Host.pinned(&.{}));
+    var many: [max_pinned_addresses + 1]std.Io.net.IpAddress = undefined;
+    for (&many) |*a| a.* = try .parse("127.0.0.1", 0);
+    try std.testing.expectError(error.InvalidHost, Host.pinned(&many));
 }
