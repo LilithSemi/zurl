@@ -523,7 +523,7 @@ fn connectName(
     var results_buffer: [2 * addresses_per_family]ConnectError!std.Io.net.Stream = undefined;
     var results: std.Io.Queue(ConnectError!std.Io.net.Stream) = .init(&results_buffer);
 
-    var both = io.async(connectBothFamilies, .{ io, name, port, &results });
+    var both = spawn(io, connectBothFamilies, .{ io, name, port, &results });
     defer {
         both.cancel(io) catch {};
         // Every stream that arrived after the winner is closed here. A
@@ -561,7 +561,7 @@ fn connectAddresses(io: std.Io, list: []const std.Io.net.IpAddress, port: u16) C
     var results_buffer: [max_pinned_addresses]ConnectError!std.Io.net.Stream = undefined;
     var results: std.Io.Queue(ConnectError!std.Io.net.Stream) = .init(&results_buffer);
 
-    var all = io.async(enqueueAll, .{ io, list, port, &results });
+    var all = spawn(io, enqueueAll, .{ io, list, port, &results });
     defer {
         all.cancel(io) catch {};
         while (results.getOneUncancelable(io)) |loser| {
@@ -595,7 +595,7 @@ fn enqueueAll(
     for (list) |address| {
         var target = address;
         target.setPort(port);
-        group.async(io, enqueueConnection, .{ io, target, results });
+        spawnInGroup(&group, io, enqueueConnection, .{ io, target, results });
     }
     return group.await(io);
 }
@@ -613,8 +613,8 @@ fn connectBothFamilies(
 ) LookupError!void {
     defer results.close(io);
 
-    var ip6 = io.async(connectFamily, .{ io, name, port, std.Io.net.IpAddress.Family.ip6, results });
-    var ip4 = io.async(connectFamily, .{ io, name, port, std.Io.net.IpAddress.Family.ip4, results });
+    var ip6 = spawn(io, connectFamily, .{ io, name, port, std.Io.net.IpAddress.Family.ip6, results });
+    var ip4 = spawn(io, connectFamily, .{ io, name, port, std.Io.net.IpAddress.Family.ip4, results });
     const ip6_result = ip6.await(io);
     const ip4_result = ip4.await(io);
 
@@ -642,7 +642,7 @@ fn connectFamily(
     var group: std.Io.Group = .init;
     defer group.cancel(io);
     for (addresses[0..found]) |address| {
-        group.async(io, enqueueConnection, .{ io, address, results });
+        spawnInGroup(&group, io, enqueueConnection, .{ io, address, results });
     }
     return group.await(io);
 }
@@ -672,7 +672,7 @@ fn lookupFamily(
     // The canonical name is left out on purpose. Nothing above this file
     // reads it, and asking for it makes the resolver expand a `CNAME`
     // record of the answer into a buffer of the caller.
-    var lookup = io.async(std.Io.net.HostName.lookup, .{ name, io, &queue, .{
+    var lookup = spawn(io, std.Io.net.HostName.lookup, .{ name, io, &queue, .{
         .port = port,
         .family = family,
     } });
@@ -696,6 +696,31 @@ fn lookupFamily(
     // for the task.
     if (found == 0) try lookup.await(io);
     return found;
+}
+
+/// Runs `function` on its own thread, so a connect that hangs cannot stop
+/// the next one. `async` can run the task in the caller when worker
+/// threads are few. With no concurrency, this falls back to `async`.
+fn spawn(
+    io: std.Io,
+    comptime function: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(function)),
+) std.Io.Future(@typeInfo(@TypeOf(function)).@"fn".return_type.?) {
+    return io.concurrent(function, args) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => io.async(function, args),
+    };
+}
+
+/// `spawn` for a task in `group`.
+fn spawnInGroup(
+    group: *std.Io.Group,
+    io: std.Io,
+    comptime function: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(function)),
+) void {
+    group.concurrent(io, function, args) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => group.async(io, function, args),
+    };
 }
 
 /// Dials one address and puts the result, good or bad, into `results`.
@@ -1594,4 +1619,34 @@ test "Host.pinned refuses an empty list and a list over the bound" {
     var many: [max_pinned_addresses + 1]std.Io.net.IpAddress = undefined;
     for (&many) |*a| a.* = try .parse("127.0.0.1", 0);
     try std.testing.expectError(error.InvalidHost, Host.pinned(&many));
+}
+
+test "an address that does not answer does not hold back a live one when worker threads are few" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    // Other systems can size a zero backlog larger and accept the connect.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    // With no worker thread for `async`, an eager fan out dials in order.
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // A listener with a full accept queue drops each new SYN, so a connect
+    // to it does not complete.
+    var dead = try (try std.Io.net.IpAddress.parse(loopback, 0)).listen(io, .{ .kernel_backlog = 0 });
+    defer dead.deinit(io);
+    const filler = try dead.socket.address.connect(io, .{ .mode = .stream });
+    defer filler.close(io);
+    const port = dead.socket.address.getPort();
+
+    var live = (try std.Io.net.IpAddress.parse(loopback6, port)).listen(io, .{}) catch |err| switch (err) {
+        error.AddressFamilyUnsupported, error.AddressUnavailable, error.AddressInUse => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    defer live.deinit(io);
+
+    const list = [_]std.Io.net.IpAddress{ try .parse(loopback, 0), try .parse(loopback6, 0) };
+    const stream = try dial(io, try Host.pinned(&list), port, .{ .timeout = millis(2_000) });
+    defer stream.close(io);
+    if (can_read_peer_address) try testing.expect((try peerAddress(stream)) == .ip6);
 }
