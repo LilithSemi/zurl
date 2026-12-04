@@ -64,6 +64,7 @@ const test_server = @import("zurl-http").test_server;
 const tls_test_server = @import("zurl-tls").test_server;
 const zurl_core = @import("zurl-core");
 const Client = @import("Client.zig");
+const Transfer = @import("Transfer.zig");
 const download = @import("download.zig");
 const Diagnostics = zurl_core.Diagnostics;
 
@@ -448,4 +449,50 @@ test "a write the local filesystem refuses maps to FetchCacheWriteFailed" {
         download.toFile(&client, url_text, tmp.dir, "missing/output", .{}, &d),
     );
     try testing.expect(d.message != null);
+}
+
+test "a pinned address list keeps the url's name for the certificate check" {
+    var server: tls_test_server.TlsTestServer = undefined;
+    try server.startWith(&.{ ok_response, ok_response }, .{ .chain = .ca_issued });
+    defer server.stop();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var pem_buf: [tls_test_server.root_pem_max]u8 = undefined;
+    const pem = try server.rootPem(&pem_buf);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "root.pem", .data = pem });
+    const cacert = try tmp.dir.realPathFileAlloc(testing.io, "root.pem", testing.allocator);
+    defer testing.allocator.free(cacert);
+
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    const names = [_][]const u8{ tls_test_server.host_name, tls_test_server.other_host_name };
+    for (names) |name| {
+        var client: Client = .init(testing.allocator, testing.io);
+        defer client.deinit();
+
+        const url_text = try std.fmt.allocPrint(
+            testing.allocator,
+            "https://{s}:{d}/",
+            .{ name, server.port() },
+        );
+        defer testing.allocator.free(url_text);
+        const overrides = [_]Transfer.HostOverride{.{
+            .from_host = name,
+            .from_port = server.port(),
+            .to_host = "127.0.0.1",
+            .to_port = server.port(),
+            .to_addresses = &list,
+        }};
+
+        const result = download.toFile(&client, url_text, tmp.dir, "output", .{
+            .ca = .{ .cacert = cacert },
+            .connect_to = &overrides,
+        }, null);
+        if (std.mem.eql(u8, name, tls_test_server.host_name)) {
+            try testing.expectEqual(@as(u16, 200), (try result).status);
+        } else {
+            try testing.expectError(error.PeerFailedVerification, result);
+        }
+    }
 }

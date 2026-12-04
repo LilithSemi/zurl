@@ -1292,6 +1292,9 @@ const Origin = struct {
     dial_storage: [masked_host_max]u8,
     dial_len: usize,
     dial_port: u16,
+    /// SHA-256 of the pinned address list, or null for a dial that
+    /// resolves a name.
+    pin: ?[std.crypto.hash.sha2.Sha256.digest_length]u8,
     /// The proxy this connection goes through, when it goes through one.
     ///
     /// **A pooled connection through one proxy must never serve a request
@@ -1400,6 +1403,7 @@ const Origin = struct {
             // before overrides existed.
             .dial_len = if (target.overridden) target.host.len else 0,
             .dial_port = if (target.overridden) target.port else 0,
+            .pin = pinDigest(target.addresses),
             // A transfer that named no proxy leaves every field below at
             // the value it had before proxies existed, so its key is byte
             // for byte the old one.
@@ -1454,6 +1458,10 @@ const Origin = struct {
         // names. See `dial_storage`.
         if (a.dial_port != b.dial_port) return false;
         if (!std.mem.eql(u8, a.dialHost(), b.dialHost())) return false;
+        // A pinned list is a peer too. Two lists, or a list and a lookup,
+        // never share a socket.
+        if ((a.pin == null) != (b.pin == null)) return false;
+        if (a.pin) |digest| if (!std.mem.eql(u8, &digest, &b.pin.?)) return false;
         // **The proxy, which is where the socket really ends.** A null on
         // one side and a proxy on the other are two different peers, so
         // the optional is compared and not only the fields inside it.
@@ -1476,6 +1484,30 @@ const Origin = struct {
         return std.mem.eql(u8, a.host(), b.host());
     }
 };
+
+/// A digest of a pinned address list, or null when the list is empty.
+fn pinDigest(addresses: []const std.Io.net.IpAddress) ?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
+    if (addresses.len == 0) return null;
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    for (addresses) |address| switch (address) {
+        .ip4 => |a| {
+            hash.update(&.{4});
+            hash.update(&a.bytes);
+            hash.update(std.mem.asBytes(&std.mem.nativeToBig(u16, a.port)));
+        },
+        .ip6 => |a| {
+            hash.update(&.{6});
+            hash.update(&a.bytes);
+            hash.update(std.mem.asBytes(&std.mem.nativeToBig(u16, a.port)));
+            hash.update(std.mem.asBytes(&std.mem.nativeToBig(u32, a.flow)));
+            hash.update(std.mem.asBytes(&std.mem.nativeToBig(u32, a.interface.index)));
+        },
+    };
+    return hash.finalResult();
+}
+
+/// The reason a redirect off a pinned hop stops.
+const pin_redirect_message = "a redirect may not leave the addresses this transfer is pinned to";
 
 /// A digest of the proxy credential, or of nothing at all when there is no
 /// proxy.
@@ -2698,6 +2730,7 @@ fn routeFor(
         .proxy = null,
         .host = target.host,
         .port = target.port,
+        .addresses = target.addresses,
         .proxied_head = null,
         .tls = switch (protocol) {
             .plain => .none,
@@ -3067,6 +3100,9 @@ const Route = struct {
     host: []const u8,
     /// The port the socket opens to.
     port: u16,
+    /// Addresses the socket dials with no lookup, or empty to resolve
+    /// `host`.
+    addresses: []const std.Io.net.IpAddress = &.{},
     /// Whether the request head names the whole url and carries the proxy
     /// credential. Non-null only for a cleartext origin through an HTTP or
     /// an HTTPS proxy, where the proxy reads the request. See
@@ -3780,10 +3816,21 @@ const Exchange = struct {
             // The hop that is open still points at the text this is about
             // to overwrite, so it closes first.
             exchange.close();
+            const was_pinned = if (hop.url.port) |port|
+                engine.dialTarget(hop.connect_to, hop.url.host, port).addresses.len != 0
+            else
+                false;
             const text = chain.?[0..target.len];
             @memcpy(text, target);
             hop.url = zurl_core.url.parse(text) catch return error.InvalidUrl;
             final_url = text;
+            if (was_pinned) {
+                const port = hop.url.port orelse return error.InvalidUrl;
+                if (engine.dialTarget(hop.connect_to, hop.url.host, port).addresses.len == 0) {
+                    engine_state.open_cause = pin_redirect_message;
+                    return error.UnsupportedProtocol;
+                }
+            }
 
             rewriteHop(&hop, status);
             if (referer) |value| try applyAutoReferer(
@@ -4197,7 +4244,10 @@ const Exchange = struct {
         // allows, so the url is well formed and only the lookup is
         // impossible. curl answers it with exit 6 and this hop does the
         // same. See `zurl_net.tcp.Host.InitError.HostNameTooLong`.
-        const host = zurl_net.tcp.Host.init(route.host) catch |err| {
+        const host = (if (route.addresses.len != 0)
+            zurl_net.tcp.Host.pinned(route.addresses)
+        else
+            zurl_net.tcp.Host.init(route.host)) catch |err| {
             if (route.proxy == null) return switch (err) {
                 error.InvalidHost => error.InvalidUrl,
                 error.HostNameTooLong => resolve: {
@@ -13748,6 +13798,122 @@ test "--connect-to reaches another address and still sends the url's own host li
     try testing.expect(std.mem.indexOf(u8, head, host_line) != null);
     // And nothing put the dialed address on the wire.
     try testing.expect(std.mem.indexOf(u8, head, "127.0.0.1") == null);
+}
+
+/// Opens `path` on `pinned.invalid:port` with a list that pins the name to
+/// loopback, and returns the exchange.
+fn openPinned(
+    http_engine: *Engine,
+    port: u16,
+    path: []const u8,
+    follow: u16,
+    list: []const std.Io.net.IpAddress,
+) !*engine.Exchange {
+    const url_text = try std.fmt.allocPrint(
+        testing.allocator,
+        "http://pinned.invalid:{d}{s}",
+        .{ port, path },
+    );
+    defer testing.allocator.free(url_text);
+    const overrides = [_]engine.HostOverride{.{
+        .from_host = "pinned.invalid",
+        .from_port = port,
+        .to_host = "127.0.0.1",
+        .to_port = port,
+        .to_addresses = list,
+    }};
+    return http_engine.interface().open(.{
+        .method = .GET,
+        .url = try zurl_core.url.parse(url_text),
+        .headers = &.{},
+        .redirects = .{ .follow = follow },
+        .connect_to = &overrides,
+    });
+}
+
+test "a pinned address list is dialed and the host line keeps the url's name" {
+    var server: test_server_mod.TestServer = undefined;
+    try server.start(&.{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"});
+    defer server.stop();
+
+    var http_engine: Engine = .init(testing.allocator, testing.io, .{});
+    defer http_engine.deinit();
+
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    const exchange = try openPinned(&http_engine, server.port(), "/x", 0, &list);
+    defer exchange.close();
+    try testing.expectEqual(@as(u16, 200), exchange.head().status);
+
+    const host_line = try std.fmt.allocPrint(
+        testing.allocator,
+        "host: pinned.invalid:{d}\r\n",
+        .{server.port()},
+    );
+    defer testing.allocator.free(host_line);
+    try testing.expect(std.mem.indexOf(u8, server.requestHead(0).?, host_line) != null);
+}
+
+test "a redirect off a pinned hop is refused before any dial" {
+    var server: test_server_mod.TestServer = undefined;
+    try server.start(&.{"HTTP/1.1 302 Found\r\nLocation: http://elsewhere.invalid:1/\r\nContent-Length: 0\r\n\r\n"});
+    defer server.stop();
+
+    var http_engine: Engine = .init(testing.allocator, testing.io, .{});
+    defer http_engine.deinit();
+
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    try testing.expectError(
+        error.UnsupportedProtocol,
+        openPinned(&http_engine, server.port(), "/", 5, &list),
+    );
+    try testing.expectEqualStrings(
+        "a redirect may not leave the addresses this transfer is pinned to",
+        http_engine.open_cause.?,
+    );
+    try testing.expectEqual(@as(usize, 1), server.accepts());
+    try testing.expect(server.requestHead(1) == null);
+}
+
+test "a redirect to a path on the pinned host follows" {
+    var server: test_server_mod.TestServer = undefined;
+    try server.start(&.{
+        "HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    });
+    defer server.stop();
+
+    var http_engine: Engine = .init(testing.allocator, testing.io, .{});
+    defer http_engine.deinit();
+
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    const exchange = try openPinned(&http_engine, server.port(), "/", 5, &list);
+    defer exchange.close();
+    try testing.expectEqual(@as(u16, 200), exchange.head().status);
+    try testing.expectEqual(@as(usize, 2), server.accepts());
+}
+
+test "a pinned connection and an unpinned one to the same name do not share a socket" {
+    const req: engine.Request = .{
+        .method = .GET,
+        .url = try zurl_core.url.parse("http://pinned.invalid/"),
+        .headers = &.{},
+        .redirects = .unfollowed,
+    };
+    const one = [_]std.Io.net.IpAddress{try .parse("192.0.2.1", 0)};
+    const two = [_]std.Io.net.IpAddress{try .parse("192.0.2.2", 0)};
+    const unpinned: engine.DialTarget = .{ .host = "127.0.0.1", .port = 80, .overridden = true };
+    var pinned_one = unpinned;
+    pinned_one.addresses = &one;
+    var pinned_two = unpinned;
+    pinned_two.addresses = &two;
+
+    const plain = directOrigin(.plain, "pinned.invalid", 80, unpinned, req).?;
+    const first = directOrigin(.plain, "pinned.invalid", 80, pinned_one, req).?;
+    const again = directOrigin(.plain, "pinned.invalid", 80, pinned_one, req).?;
+    const second = directOrigin(.plain, "pinned.invalid", 80, pinned_two, req).?;
+    try testing.expect(!plain.eql(&first));
+    try testing.expect(!first.eql(&second));
+    try testing.expect(first.eql(&again));
 }
 
 test "auto_referer sends the previous hop's url on each hop and none on the first" {
