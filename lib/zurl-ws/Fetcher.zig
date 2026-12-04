@@ -416,7 +416,19 @@ pub fn open(f: *Fetcher, url: zurl_core.Url, options: Options, d: ?*Diagnostics)
                 f.effective_len = text.len;
                 @memcpy(f.effective_storage[0..text.len], text);
                 const kept = f.effective_storage[0..f.effective_len];
+                const was_pinned = if (current.port) |port|
+                    zurl_net.override.isPinned(options.connect_to, current.host, port)
+                else
+                    false;
                 current = parseUrl(kept) catch |err| return Diagnostics.record(d, err, .{ .url = kept });
+                if (was_pinned) {
+                    const port = current.port orelse return fail(d, error.InvalidUrl, &.{
+                        "a websocket url names a port, and this one names none",
+                    });
+                    if (!zurl_net.override.isPinned(options.connect_to, current.host, port)) {
+                        return fail(d, error.UnsupportedProtocol, &.{zurl_net.override.pin_redirect_message});
+                    }
+                }
                 hop_options.credentials = null;
                 // **And the netrc file, which is stricter than curl and
                 // than `zurl.Client`.** A netrc `default` entry answers for
@@ -1929,6 +1941,37 @@ test "a redirect into a protocol the policy forbids never opens" {
     );
     try testing.expectEqual(@as(?u32, 1), d.curl_code);
     try testing.expect(std.mem.indexOf(u8, d.message.?, "may not follow into") != null);
+}
+
+test "a redirect off a pinned hop is refused before any dial" {
+    var first: test_server.Server = undefined;
+    try first.start(.{
+        .status_line = "HTTP/1.1 302 Found",
+        .write_upgrade_headers = false,
+        .accept = .none,
+        .extra_headers = "Location: ws://other.invalid:1/next\r\n",
+    });
+    defer first.stop();
+
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    var url_buffer: [96]u8 = undefined;
+    const text = try std.fmt.bufPrint(&url_buffer, "ws://pinned.invalid:{d}/chat", .{first.port()});
+    var f: Fetcher = .init(testing.allocator, testing.io);
+    defer f.deinit();
+    var d: Diagnostics = .{};
+    try testing.expectError(error.UnsupportedProtocol, f.open(try parseUrl(text), .{
+        .max_redirects = 10,
+        .redirect_protocols = ws_redirects,
+        .connect_to = &.{.{
+            .from_host = "pinned.invalid",
+            .from_port = first.port(),
+            .to_addresses = &list,
+        }},
+    }, &d));
+    try testing.expectEqualStrings(
+        "a redirect may not leave the addresses this transfer is pinned to",
+        d.message.?,
+    );
 }
 
 test "a redirect a policy permits but this package cannot open is refused" {

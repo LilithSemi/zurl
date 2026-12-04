@@ -480,7 +480,6 @@ test "a pinned address list keeps the url's name for the certificate check" {
         const overrides = [_]Transfer.HostOverride{.{
             .from_host = name,
             .from_port = server.port(),
-            .to_host = "127.0.0.1",
             .to_port = server.port(),
             .to_addresses = &list,
         }};

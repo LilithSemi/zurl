@@ -1506,9 +1506,6 @@ fn pinDigest(addresses: []const std.Io.net.IpAddress) ?[std.crypto.hash.sha2.Sha
     return hash.finalResult();
 }
 
-/// The reason a redirect off a pinned hop stops.
-const pin_redirect_message = "a redirect may not leave the addresses this transfer is pinned to";
-
 /// A digest of the proxy credential, or of nothing at all when there is no
 /// proxy.
 ///
@@ -3827,7 +3824,7 @@ const Exchange = struct {
             if (was_pinned) {
                 const port = hop.url.port orelse return error.InvalidUrl;
                 if (engine.dialTarget(hop.connect_to, hop.url.host, port).addresses.len == 0) {
-                    engine_state.open_cause = pin_redirect_message;
+                    engine_state.open_cause = zurl_net.override.pin_redirect_message;
                     return error.UnsupportedProtocol;
                 }
             }
@@ -4096,6 +4093,13 @@ const Exchange = struct {
         // Nothing of the new hop is written here. The target is a
         // **server's** text, and only the caller decides to open it.
         if (target.scheme.len > 0 and !speaksScheme(target.scheme)) {
+            // The caller would dial the new protocol with the same
+            // overrides, so a pinned hop stops here.
+            const port = hop.url.port orelse return error.InvalidUrl;
+            if (zurl_net.override.isPinned(hop.connect_to, hop.url.host, port)) {
+                engine_state.open_cause = zurl_net.override.pin_redirect_message;
+                return error.UnsupportedProtocol;
+            }
             try engine_state.recordHandoff(location);
             return error.RedirectToOtherProtocol;
         }
@@ -13872,6 +13876,34 @@ test "a redirect off a pinned hop is refused before any dial" {
     );
     try testing.expectEqual(@as(usize, 1), server.accepts());
     try testing.expect(server.requestHead(1) == null);
+}
+
+test "a redirect off a pinned hop to another protocol is refused before any dial" {
+    const locations = [_][]const u8{ "ftp://other.invalid/", "ftp://pinned.invalid/" };
+    for (locations) |location| {
+        var response_buf: [160]u8 = undefined;
+        const response = try std.fmt.bufPrint(
+            &response_buf,
+            "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\n\r\n",
+            .{location},
+        );
+        var server: test_server_mod.TestServer = undefined;
+        try server.start(&.{response});
+        defer server.stop();
+
+        var http_engine: Engine = .init(testing.allocator, testing.io, .{});
+        defer http_engine.deinit();
+
+        const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+        try testing.expectError(
+            error.UnsupportedProtocol,
+            openPinned(&http_engine, server.port(), "/", 5, &list),
+        );
+        try testing.expectEqualStrings(
+            "a redirect may not leave the addresses this transfer is pinned to",
+            http_engine.open_cause.?,
+        );
+    }
 }
 
 test "a redirect to a path on the pinned host follows" {

@@ -125,6 +125,14 @@ pub fn dialTarget(list: []const HostOverride, host: []const u8, port: u16) DialT
     return .{ .host = host, .port = port, .overridden = false };
 }
 
+/// The reason a redirect off a pinned hop stops.
+pub const pin_redirect_message = "a redirect may not leave the addresses this transfer is pinned to";
+
+/// Whether a url naming `host` on `port` dials a pinned address list.
+pub fn isPinned(list: []const HostOverride, host: []const u8, port: u16) bool {
+    return dialTarget(list, host, port).addresses.len != 0;
+}
+
 const testing = std.testing;
 
 test "dialTarget answers the url's own host and port when no entry matches" {
